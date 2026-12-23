@@ -11,5 +11,5 @@ services:
         sync: false
       - key: EDGE_SECRET
         generateValue: true
-      - key: DATABASE_URL
+      - key: MONGODB_URI
         sync: false

@@ -1,5 +1,5 @@
 .env*
 .dev.vars*
-*.sqlite*
 node_modules/
 .wrangler/
+!.env.example
