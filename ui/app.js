@@ -1,4 +1,6 @@
 const paths = {
+  links:
+    "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7 M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7",
   keys: "M14 12a5 5 0 1 0-2-2L3 19v3h4v-3h3v-3h2z M17 6h.1",
   files: "M5 2h9l5 5v15H5z M14 2v6h5 M9 13h6 M9 17h4",
   blocks: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M6 6l12 12",
@@ -90,7 +92,8 @@ async function api(route, data) {
   return j;
 }
 // Persist one non-exportable signing key per origin. Concurrent tabs share the winner.
-async function browserPair() {
+async function browserPair(link) {
+  const slot = link ? "claim:" + link : "pair";
   if (!window.isSecureContext || !crypto.subtle || !window.indexedDB)
     throw Error("Cần HTTPS và trình duyệt cho phép lưu dữ liệu.");
   const db = await new Promise((resolve, reject) => {
@@ -103,11 +106,11 @@ async function browserPair() {
     return new Promise((resolve, reject) => {
       const tx = db.transaction("keys", candidate ? "readwrite" : "readonly"),
         store = tx.objectStore("keys");
-      const req = store.get("pair");
+      const req = store.get(slot);
       let result;
       req.onsuccess = () => {
         result = req.result || candidate;
-        if (!req.result && candidate) store.put(candidate, "pair");
+        if (!req.result && candidate) store.put(candidate, slot);
       };
       tx.oncomplete = () => resolve(result);
       tx.onabort = () => reject(tx.error);
@@ -117,11 +120,15 @@ async function browserPair() {
     return (
       (await load()) ||
       (await load(
-        await crypto.subtle.generateKey(
-          { name: "ECDSA", namedCurve: "P-256" },
-          false,
-          ["sign", "verify"],
-        ),
+        link
+          ? Array.from(crypto.getRandomValues(new Uint8Array(32)), (n) =>
+              n.toString(16).padStart(2, "0"),
+            ).join("")
+          : await crypto.subtle.generateKey(
+              { name: "ECDSA", namedCurve: "P-256" },
+              false,
+              ["sign", "verify"],
+            ),
       ))
     );
   } finally {
@@ -291,6 +298,7 @@ function portal(admin) {
 }
 const sections = {
   keys: ["Key truy cập", "Tạo key"],
+  links: ["Link key", "Tạo link"],
   files: ["File raw", "Tải file lên"],
   blocks: ["Chặn thiết bị", "Chặn thiết bị"],
   events: ["Nhật ký", ""],
@@ -388,6 +396,24 @@ function rows() {
               : btn("Nhập key gốc", "restore", r.id)) +
             btn("Quản lý", "manage", r.id) +
             btn(r.state === "deny" ? "Whitelist" : "Blacklist", "toggle", r.id);
+        } else if (tab === "links") {
+          title = esc(r.label);
+          sub =
+            r.used +
+            " / " +
+            r.quota +
+            " key đã cấp · " +
+            (r.days ? r.days + " ngày mỗi key" : "Key vĩnh viễn");
+          tag = !r.active
+            ? "Tạm dừng"
+            : r.used >= r.quota
+              ? "Hết lượt"
+              : "Đang mở";
+          bad = tag !== "Đang mở";
+          actions =
+            btn("Lấy link", "showlink", r.id) +
+            btn("Sửa", "editlink", r.id) +
+            btn(r.active ? "Tạm dừng" : "Mở lại", "togglelink", r.id);
         } else if (tab === "files") {
           title = esc(r.name);
           sub = "Cập nhật " + date(r.updated);
@@ -448,6 +474,57 @@ function editor(f = {}) {
     }
   };
 }
+function showLink(id) {
+  openForm(
+    "Link nhận key",
+    "<p>Dán URL này vào ô đích của dịch vụ vượt link. Ai có URL đều có thể nhận key khi còn lượt.</p><textarea readonly>" +
+      esc(location.origin + "/?claim=" + id) +
+      "</textarea>" +
+      btn("Sao chép link", "copy"),
+  );
+}
+function linkForm(r) {
+  openForm(
+    r ? "Sửa link" : "Tạo link",
+    field(
+      "Tên link",
+      "label",
+      'required maxlength="60" placeholder="Ví dụ: Key hằng ngày" value="' +
+        esc(r?.label) +
+        '"',
+    ) +
+      field(
+        "Thời hạn mỗi key (ngày, 0 là vĩnh viễn)",
+        "days",
+        'required type="number" min="0" max="36500" value="' +
+          (r?.days ?? 1) +
+          '"',
+      ) +
+      field(
+        "Tổng số key có thể cấp",
+        "quota",
+        'required type="number" min="' +
+          Math.max(1, r?.used || 0) +
+          '" max="100000" value="' +
+          (r?.quota ?? 50) +
+          '"',
+      ) +
+      "<p>Mỗi trình duyệt nhận một key cho link này. Thời hạn tính từ lúc nhận. Thay đổi chỉ áp dụng cho lượt cấp mới.</p>",
+    r ? "Lưu" : "Tạo link",
+    async (data) => {
+      const result = await api("link", {
+        action: r ? "edit" : "create",
+        id: r?.id,
+        ...data,
+        days: +data.days,
+        quota: +data.quota,
+      });
+      if (!r) showLink(result.id);
+      else modal.close();
+      await refresh();
+    },
+  );
+}
 document.addEventListener("click", async (e) => {
   const a = e.target.dataset.do,
     id = e.target.dataset.id;
@@ -460,6 +537,14 @@ document.addEventListener("click", async (e) => {
     }
     if (a === "refresh") await refresh();
     if (a === "close") modal.close();
+    if (tab === "links") {
+      const link = state.links.find((x) => x.id === id);
+      if (a === "new") linkForm();
+      if (a === "editlink") linkForm(link);
+      if (a === "showlink") showLink(id);
+      if (a === "togglelink")
+        await change("link", { id, action: link.active ? "pause" : "resume" });
+    }
     if (a === "new" && tab === "keys")
       openForm(
         "Tạo key",
@@ -569,4 +654,51 @@ if (location.pathname === "/admin") {
       $("#entry output").textContent = e.message;
     }
   });
-} else portal(false);
+} else {
+  const link = new URLSearchParams(location.search).get("claim");
+  if (link === null) portal(false);
+  else receive(link);
+}
+async function receive(link) {
+  main.innerHTML =
+    '<section class="portal"><div id="entry"><h1>Đang nhận key…</h1><p>Vui lòng đợi một chút.</p></div></section>';
+  try {
+    if (!/^[0-9a-f]{32}$/.test(link)) throw Error("Link không hợp lệ.");
+    if (document.prerendering)
+      await new Promise((resolve) =>
+        document.addEventListener("prerenderingchange", resolve, {
+          once: true,
+        }),
+      );
+    const ticket = await browserPair(link);
+    const { key, expiry } = await api("claim", { link, ticket });
+    portal(false);
+    $("#entry h1").textContent = "Key của bạn";
+    $("#entry p").textContent =
+      (expiry ? "Hết hạn lúc " + date(expiry) : "Key vĩnh viễn") +
+      ". Nhấn Redeem để kích hoạt.";
+    const input = $("#inputs input");
+    input.value = key;
+    input.readOnly = true;
+    $("#inputs").insertAdjacentHTML(
+      "beforeend",
+      '<button type="button" id="copyClaim">Sao chép key</button>',
+    );
+    $("#copyClaim").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(key);
+        notice("Đã sao chép key");
+      } catch {
+        input.select();
+        notice("Nhấn giữ để sao chép");
+      }
+    };
+  } catch (err) {
+    $("#entry h1").textContent = "Chưa nhận được key";
+    $("#entry p").textContent = err.message;
+    $("#entry").insertAdjacentHTML(
+      "beforeend",
+      '<a href="/">Về trang Redeem</a>',
+    );
+  }
+}

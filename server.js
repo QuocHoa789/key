@@ -43,6 +43,8 @@ try {
         { key: { digest: 1 }, unique: true },
         { key: { created: -1 } },
       ]),
+    db.collection("links").createIndex({ created: -1 }),
+    db.collection("claims").createIndex({ link: 1 }),
     db.collection("files").createIndex({ updated: -1 }),
     db.collection("events").createIndex({ created: -1 }),
     db
@@ -64,6 +66,8 @@ try {
   process.exit(1);
 }
 const licenses = db.collection("licenses"),
+  links = db.collection("links"),
+  claims = db.collection("claims"),
   files = db.collection("files"),
   sessions = db.collection("sessions"),
   blocks = db.collection("blocks"),
@@ -299,7 +303,7 @@ async function verify(b, path) {
 }
 const cookies = local ? "noa" : "__Host-noa";
 // Load only the public UI. Secrets, test files and server source stay private.
-const version = "vexzkey-v7";
+const version = "vexzkey-v8";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -481,6 +485,82 @@ const server = createServer(
         cookie(secret, 28800);
         return send({ ok: true });
       }
+      if (post && path === "/api/claim") {
+        limit("claim:" + ip, 12);
+        const link = str(b.link, 32),
+          ticket = str(b.ticket, 64);
+        check(/^[a-f0-9]{32}$/.test(link) && /^[a-f0-9]{64}$/.test(ticket));
+        const receipt = hash(link + ":" + ticket);
+        const result = await client.withSession((session) =>
+          session.withTransaction(
+            async () => {
+              const prior = await claims.findOne({ _id: receipt }, { session });
+              if (prior) {
+                const saved = await licenses.findOne(
+                  { _id: prior.license },
+                  { session },
+                );
+                check(
+                  saved &&
+                    saved.state === "allow" &&
+                    (!saved.expiry || saved.expiry > Date.now()),
+                  "Key đã bị thu hồi hoặc hết hạn.",
+                  410,
+                );
+                const { key } = displayKey(saved);
+                check(key, "Không thể đọc key. Liên hệ quản trị viên.", 503);
+                return { key, expiry: saved.expiry };
+              }
+              const campaign = await links.findOneAndUpdate(
+                {
+                  _id: link,
+                  active: true,
+                  $expr: { $lt: ["$used", "$quota"] },
+                },
+                { $inc: { used: 1 } },
+                { session },
+              );
+              check(
+                campaign,
+                "Link đã tạm dừng, hết lượt hoặc không tồn tại.",
+                410,
+              );
+              const id = uid(),
+                key = newKey(),
+                created = Date.now(),
+                expiry = campaign.days ? created + campaign.days * 86400000 : 0;
+              await licenses.insertOne(
+                {
+                  _id: id,
+                  id,
+                  digest: hash(key),
+                  sealed: seal(id, key),
+                  hint: key.slice(-8),
+                  label: "Link · " + campaign.label,
+                  link,
+                  state: "allow",
+                  device: null,
+                  expiry,
+                  created,
+                  hits: 0,
+                  lastuse: null,
+                },
+                { session },
+              );
+              await claims.insertOne(
+                { _id: receipt, license: id, link },
+                { session },
+              );
+              return { key, expiry };
+            },
+            {
+              readConcern: { level: "snapshot" },
+              writeConcern: { w: "majority" },
+            },
+          ),
+        );
+        return send(result);
+      }
       if (post && path === "/api/exists") {
         limit("exists:" + ip, 30);
         return send({
@@ -534,7 +614,7 @@ const server = createServer(
       }
       if (path === "/api/dashboard") {
         limit("dash:" + ip, 60);
-        const [keys, docs, blocked, log] = await Promise.all([
+        const [keys, docs, blocked, log, campaigns] = await Promise.all([
           licenses
             .find({}, { projection: { digest: 0, _id: 0 } })
             .sort({ created: -1 })
@@ -549,8 +629,13 @@ const server = createServer(
             .sort({ created: -1 })
             .limit(100)
             .toArray(),
+          links
+            .find({}, { projection: { _id: 0 } })
+            .sort({ created: -1 })
+            .toArray(),
         ]);
         return send({
+          links: campaigns,
           keys: keys.map(displayKey),
           files: docs,
           blocks: blocked,
@@ -566,6 +651,58 @@ const server = createServer(
       };
       const label = () => str(b.label ?? "", 80, 0);
 
+      if (path === "/api/link") {
+        if (b.action === "pause" || b.action === "resume") {
+          check(
+            (
+              await links.updateOne(
+                { _id: id },
+                { $set: { active: b.action === "resume" } },
+              )
+            ).matchedCount,
+            "Không tìm thấy link",
+            404,
+          );
+        } else {
+          check(["create", "edit"].includes(b.action));
+          expiry();
+          const quota = b.quota;
+          check(
+            Number.isInteger(quota) && quota >= 1 && quota <= 100000,
+            "Số lượng phải từ 1 đến 100.000",
+          );
+          const config = { label: str(b.label, 60), days: b.days, quota };
+          if (b.action === "create") {
+            check(b.id === undefined);
+            await links.insertOne({
+              _id: id,
+              id,
+              ...config,
+              used: 0,
+              active: true,
+              created: now,
+            });
+          } else
+            check(
+              (
+                await links.updateOne(
+                  { _id: id, used: { $lte: quota } },
+                  { $set: config },
+                )
+              ).matchedCount,
+              "Hạn mức không được thấp hơn số key đã cấp.",
+              409,
+            );
+        }
+        await audit(
+          { create: "Tạo", edit: "Sửa", pause: "Tạm dừng", resume: "Mở lại" }[
+            b.action
+          ] +
+            " link · " +
+            id.slice(-6),
+        );
+        return send({ ok: true, id });
+      }
       if (path === "/api/create") {
         const count = b.count ?? 1,
           keys = [],
