@@ -303,7 +303,7 @@ async function verify(b, path) {
 }
 const cookies = local ? "noa" : "__Host-noa";
 // Load only the public UI. Secrets, test files and server source stay private.
-const version = "vexzkey-v8";
+const version = "vexzkey-v9";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -487,7 +487,21 @@ const server = createServer(
       }
       if (post && path === "/api/claim") {
         limit("claim:" + ip, 12);
-        const link = str(b.link, 32),
+        const personal = b.claim !== undefined;
+        let source = b.link;
+        if (personal) {
+          const claim = str(b.claim, 64);
+          check(/^[a-f0-9]{64}$/.test(claim));
+          source = (
+            await claims.findOne({ _id: claim }, { projection: { link: 1 } })
+          )?.link;
+          check(
+            source && claim === hash(source + ":" + str(b.ticket, 64)),
+            "Link này chỉ dùng được trên trình duyệt đã nhận key.",
+            403,
+          );
+        }
+        const link = str(source, 32),
           ticket = str(b.ticket, 64);
         check(/^[a-f0-9]{32}$/.test(link) && /^[a-f0-9]{64}$/.test(ticket));
         const receipt = hash(link + ":" + ticket);
@@ -511,6 +525,7 @@ const server = createServer(
                 check(key, "Không thể đọc key. Liên hệ quản trị viên.", 503);
                 return { key, expiry: saved.expiry };
               }
+              check(!personal, "Link không còn hiệu lực.", 410);
               const campaign = await links.findOneAndUpdate(
                 {
                   _id: link,
@@ -559,7 +574,7 @@ const server = createServer(
             },
           ),
         );
-        return send(result);
+        return send({ ...result, claim: receipt });
       }
       if (post && path === "/api/exists") {
         limit("exists:" + ip, 30);
@@ -583,17 +598,23 @@ const server = createServer(
         const id = path.slice(5);
         const f = await files.findOne(
           { _id: id },
-          { projection: { scope: 1, updated: 1 } },
+          { projection: { scope: 1, updated: 1, disabled: 1 } },
         );
 
         check(f, "Không tìm thấy file", 404);
+        check(!f.disabled, "Raw đã tắt", 404);
         if (f.scope === "private") {
           check(post, "Cần xác thực thiết bị", 403);
           await verify(b, path);
         }
         reserve(res, true);
         const current = await files.findOne(
-          { _id: id, scope: f.scope, updated: f.updated },
+          {
+            _id: id,
+            scope: f.scope,
+            updated: f.updated,
+            disabled: { $ne: true },
+          },
           { projection: { body: 1 } },
         );
         check(current, "File đã thay đổi", 409);
@@ -781,6 +802,17 @@ const server = createServer(
           (b.remove === true ? "Bỏ chặn " : "Chặn ") + device.slice(0, 12),
         );
       } else if (path === "/api/file") {
+        if (b.action === "set-raw") {
+          check(typeof b.disabled === "boolean");
+          const file = await files.findOneAndUpdate(
+            { _id: id },
+            { $set: { disabled: b.disabled } },
+            { projection: { name: 1 } },
+          );
+          check(file, "File đã bị xóa", 404);
+          await audit((b.disabled ? "Tắt raw · " : "Bật raw · ") + file.name);
+          return send({ ok: true, id });
+        }
         if (b.action === "read") {
           const f = await files.findOne(
             { _id: id },

@@ -92,7 +92,7 @@ async function api(route, data) {
   return j;
 }
 // Persist one non-exportable signing key per origin. Concurrent tabs share the winner.
-async function browserPair(link) {
+async function browserPair(link, remember) {
   const slot = link ? "claim:" + link : "pair";
   if (!window.isSecureContext || !crypto.subtle || !window.indexedDB)
     throw Error("Cần HTTPS và trình duyệt cho phép lưu dữ liệu.");
@@ -117,6 +117,7 @@ async function browserPair(link) {
     });
   }
   try {
+    if (link?.length === 64) return await load(remember);
     return (
       (await load()) ||
       (await load(
@@ -417,9 +418,20 @@ function rows() {
         } else if (tab === "files") {
           title = esc(r.name);
           sub = "Cập nhật " + date(r.updated);
-          tag = r.scope === "private" ? "Cần key" : "Công khai";
+          bad = !!r.disabled;
+          tag = bad
+            ? "Đã tắt"
+            : r.scope === "private"
+              ? "Cần key"
+              : "Công khai";
+          if (r.disabled)
+            sub += r.scope === "private" ? " · Cần key" : " · Công khai";
           actions =
             btn("Sao chép URL", "link", r.id) +
+            (r.scope === "public" && !r.disabled
+              ? btn("Sao chép loadstring", "lua", r.id)
+              : "") +
+            btn(r.disabled ? "Bật raw" : "Tắt raw", "rawtoggle", r.id) +
             btn("Sửa", "edit", r.id) +
             btn("Xóa", "remove", r.id, "red");
         } else if (tab === "blocks") {
@@ -477,8 +489,8 @@ function editor(f = {}) {
 function showLink(id) {
   openForm(
     "Link nhận key",
-    "<p>Dán URL này vào ô đích của dịch vụ vượt link. Ai có URL đều có thể nhận key khi còn lượt.</p><textarea readonly>" +
-      esc(location.origin + "/?claim=" + id) +
+    "<p>Dán URL chung này vào ô đích của dịch vụ vượt link. Mỗi trình duyệt nhận URL riêng. Ai có URL chung đều có thể nhận key khi còn lượt.</p><textarea readonly>" +
+      esc(location.origin + "/?start=" + id) +
       "</textarea>" +
       btn("Sao chép link", "copy"),
   );
@@ -629,9 +641,23 @@ document.addEventListener("click", async (e) => {
     if (a === "unblock") await change("block", { digest: id, remove: true });
     if (a === "new" && tab === "files") editor();
     if (a === "edit") editor(await api("file", { action: "read", id }));
-    if (a === "link") {
-      await navigator.clipboard.writeText(location.origin + "/raw/" + id);
-      notice("Đã sao chép URL");
+    if (a === "rawtoggle") {
+      const file = state.files.find((f) => f.id === id);
+      await change("file", { id, action: "set-raw", disabled: !file.disabled });
+    }
+    if (a === "link" || a === "lua") {
+      const url = location.origin + "/raw/" + id;
+      const value =
+        a === "lua" ? 'loadstring(game:HttpGet("' + url + '"))()' : url;
+      try {
+        await navigator.clipboard.writeText(value);
+        notice(a === "lua" ? "Đã sao chép loadstring" : "Đã sao chép URL");
+      } catch {
+        openForm(
+          "Nhấn giữ để sao chép",
+          "<textarea readonly>" + esc(value) + "</textarea>",
+        );
+      }
     }
     if (a === "remove" && confirm("Xóa vĩnh viễn?"))
       await change(k ? "key" : "file", { id, action: "delete" });
@@ -655,7 +681,8 @@ if (location.pathname === "/admin") {
     }
   });
 } else {
-  const link = new URLSearchParams(location.search).get("claim");
+  const params = new URLSearchParams(location.search);
+  const link = params.get("claim") ?? params.get("start");
   if (link === null) portal(false);
   else receive(link);
 }
@@ -663,7 +690,8 @@ async function receive(link) {
   main.innerHTML =
     '<section class="portal"><div id="entry"><h1>Đang nhận key…</h1><p>Vui lòng đợi một chút.</p></div></section>';
   try {
-    if (!/^[0-9a-f]{32}$/.test(link)) throw Error("Link không hợp lệ.");
+    if (!/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/.test(link))
+      throw Error("Link không hợp lệ.");
     if (document.prerendering)
       await new Promise((resolve) =>
         document.addEventListener("prerenderingchange", resolve, {
@@ -671,7 +699,15 @@ async function receive(link) {
         }),
       );
     const ticket = await browserPair(link);
-    const { key, expiry } = await api("claim", { link, ticket });
+    if (!ticket) throw Error("Mở link này trong trình duyệt đã nhận key.");
+    const { key, expiry, claim } = await api(
+      "claim",
+      link.length === 64 ? { claim: link, ticket } : { link, ticket },
+    );
+    if (!/^[a-f0-9]{64}$/.test(claim))
+      throw Error("Máy chủ chưa cập nhật. Hãy tải lại trang.");
+    await browserPair(claim, ticket);
+    history.replaceState(null, "", "/?claim=" + claim);
     portal(false);
     $("#entry h1").textContent = "Key của bạn";
     $("#entry p").textContent =
