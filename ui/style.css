@@ -133,3 +133,12 @@ dialog h2{overflow-wrap:anywhere}
 #copyClaim{margin-top:10px;width:100%;justify-content:center}
 #inputs input[readonly]{font:600 clamp(12px,3.4vw,15px) monospace;letter-spacing:0;padding-right:4px;color:#ded7ff}
 @media(max-width:700px){.admin nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.admin nav button{white-space:normal;font-size:clamp(10px,2.8vw,12px);line-height:1.2;text-align:center;align-self:stretch;flex-direction:column;padding:7px 1px}.admin nav svg{flex-shrink:0}}
+.keyTools,.listTools{display:flex;align-items:center;justify-content:space-between;gap:9px}
+.keyTools{margin-top:10px}
+.keyTools button,.keyTools #verifyKey{margin:0;flex:1;height:46px;padding:8px 4px}
+#resetHwid{color:#d0c4ff;background:#241e39;border-color:#463767}
+.listTools{margin:17px 0 0}
+.listTools+.tools{margin-top:10px}
+.listTools button{font-size:13px;padding:8px 12px}
+button.danger{color:#ffadbb;background:#311b27;border-color:#553042}
+@media(max-width:1200px){.row:has([data-do=deletelink]){flex-wrap:wrap}.row:has([data-do=deletelink]) .actions{width:100%}}
