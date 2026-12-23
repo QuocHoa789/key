@@ -23,7 +23,7 @@ const local = LOCAL === "1" && !process.env.RENDER;
 if (!ADMIN_PASSWORD || ADMIN_PASSWORD.trim().length < 12)
   throw Error("ADMIN_PASSWORD cần ít nhất 12 ký tự");
 
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 if (!MONGODB_URI) throw Error("Thiếu MONGODB_URI");
 if (ADMIN_PASSWORD.trim().length > 512) throw Error("ADMIN_PASSWORD quá dài");
 let client, db;
@@ -200,6 +200,7 @@ function newKey() {
 }
 const signedRoutes = [
   "/api/redeem",
+  "/api/reset-hwid",
   "/api/verify-key",
   "/api/verify",
   "/api/check",
@@ -261,6 +262,7 @@ async function verify(b, path) {
   const device = hash(raw),
     now = Date.now();
   check(!(await blocks.findOne({ _id: device })), "Thiết bị đã bị chặn", 403);
+  const reset = path === "/api/reset-hwid";
   const redeem = path === "/api/redeem";
   const filter = {
     digest,
@@ -270,7 +272,9 @@ async function verify(b, path) {
   };
   const row = await licenses.findOneAndUpdate(
     filter,
-    { $set: { device, lastuse: now, binding: "p256" }, $inc: { hits: 1 } },
+    reset
+      ? { $set: { device: null, binding: null } }
+      : { $set: { device, lastuse: now, binding: "p256" }, $inc: { hits: 1 } },
     { projection: { expiry: 1, device: 1, id: 1, sealed: 1 } },
   );
   if (!row) {
@@ -296,6 +300,10 @@ async function verify(b, path) {
       { $set: { sealed: seal(row.id, str(b.key, 100)) } },
     );
   }
+  if (reset) {
+    await audit("Người dùng đặt lại HWID · " + row.id.slice(-8));
+    return { reset: true };
+  }
   return {
     valid: true,
     exists: true,
@@ -312,7 +320,9 @@ const services = [
     endpoint: "https://link4m.co/api-shorten/v2",
     param: "api",
     key: process.env.LINK4M_API_KEY?.trim(),
-    hosts: process.env.LINK4M_SHORT_HOSTS || "link4m.co,link4m.com",
+    hosts:
+      process.env.LINK4M_SHORT_HOSTS ||
+      "link4m.co,link4m.com,link4m.net,link4m.org",
   },
   {
     name: "AzLink",
@@ -534,7 +544,7 @@ async function shorten(service, dest, secret) {
     );
   }
 }
-const version = "vexzkey-v12";
+const version = "vexzkey-v13";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -722,6 +732,11 @@ const server = createServer(
           ticket = str(b.ticket, 64);
         check(/^[a-f0-9]{32}$/.test(link) && /^[a-f0-9]{64}$/.test(ticket));
         const receipt = hash(link + ":" + ticket);
+        check(
+          await links.findOne({ _id: link }, { projection: { _id: 1 } }),
+          "Link đã bị xóa hoặc không tồn tại.",
+          410,
+        );
         if (await claims.findOne({ _id: receipt }))
           return send({ existing: true });
         check(
@@ -941,7 +956,7 @@ const server = createServer(
             .toArray(),
           blocks.find({}, { projection: { _id: 0 } }).toArray(),
           events
-            .find({}, { projection: { _id: 0 } })
+            .find({}, { projection: { action: 1, created: 1 } })
             .sort({ created: -1 })
             .limit(100)
             .toArray(),
@@ -955,10 +970,28 @@ const server = createServer(
           keys: keys.map(displayKey),
           files: docs,
           blocks: blocked,
-          events: log,
+          events: log.map(({ _id, ...item }) => ({ ...item, id: String(_id) })),
         });
       }
       check(post, "Không tìm thấy", 404);
+      if (path === "/api/events") {
+        if (b.action === "clear") {
+          check(b.confirm === true, "Cần xác nhận xóa toàn bộ nhật ký");
+          await events.deleteMany({});
+        } else {
+          check(
+            b.action === "delete" &&
+              typeof b.id === "string" &&
+              /^[a-f0-9]{24}$/.test(b.id),
+          );
+          check(
+            (await events.deleteOne({ _id: new ObjectId(b.id) })).deletedCount,
+            "Mục đã bị xóa",
+            404,
+          );
+        }
+        return send({ ok: true });
+      }
       const id = b.id === undefined ? uid() : str(b.id, 32);
       check(/^[a-f0-9]{32}$/.test(id));
       const expiry = () => {
@@ -968,6 +1001,12 @@ const server = createServer(
       const label = () => str(b.label ?? "", 80, 0);
 
       if (path === "/api/link") {
+        if (b.action === "delete") {
+          const removed = await links.findOneAndDelete({ _id: id });
+          check(removed, "Link đã bị xóa", 404);
+          await audit("Xóa link · " + removed.label);
+          return send({ ok: true, id });
+        }
         if (b.action === "pause" || b.action === "resume") {
           check(
             (

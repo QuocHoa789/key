@@ -187,6 +187,8 @@ function submit(form, fn) {
     e.preventDefault();
     const button = form.querySelector(".primary");
     button.disabled = true;
+    const resetButton = form.querySelector("#resetHwid");
+    if (resetButton) resetButton.disabled = true;
     const verifyButton = form.querySelector("#verifyKey");
     if (verifyButton) verifyButton.disabled = true;
     const out = form.querySelector("output");
@@ -199,6 +201,7 @@ function submit(form, fn) {
     } finally {
       button.disabled = false;
       if (verifyButton) verifyButton.disabled = false;
+      if (resetButton) resetButton.disabled = false;
     }
   };
 }
@@ -258,13 +261,13 @@ function portal(admin) {
   if (!admin) {
     $("#entry .primary").insertAdjacentHTML(
       "afterend",
-      '<button id="verifyKey" type="submit">Kiểm tra key</button>',
+      '<div class="keyTools"><button id="verifyKey" type="submit">Kiểm tra key</button><button id="resetHwid" type="submit">Reset HWID</button></div>',
     );
     $("#entry").insertAdjacentHTML(
       "beforeend",
       "<small>" +
         icon("shield") +
-        "Mỗi key dùng cho một trình duyệt. Đổi trình duyệt hoặc xóa dữ liệu sẽ cần đặt lại thiết bị.</small>",
+        "Dùng Reset HWID trên trình duyệt đã Redeem trước khi chuyển thiết bị. Nếu mất thiết bị, hãy liên hệ quản trị viên.</small>",
     );
     $("#inputs input").oninput = () => {
       $("#entry output").textContent = "";
@@ -278,6 +281,22 @@ function portal(admin) {
     if (admin) {
       await api("login", data);
       await refresh();
+      return;
+    }
+    if (trigger?.id === "resetHwid") {
+      const out = $("#entry output");
+      if (
+        !confirm(
+          "Gỡ liên kết với trình duyệt này? Sau đó người có key có thể Redeem trên thiết bị khác.",
+        )
+      ) {
+        out.textContent = "";
+        return;
+      }
+      await api("reset-hwid", await proof(data.key.trim(), "/api/reset-hwid"));
+      out.className = "good";
+      out.textContent =
+        "Đã reset HWID. Bạn có thể Redeem key trên thiết bị mới.";
       return;
     }
     const verifyOnly = trigger?.id === "verifyKey";
@@ -304,8 +323,56 @@ const sections = {
   blocks: ["Chặn thiết bị", "Chặn thiết bị"],
   events: ["Nhật ký", ""],
 };
+let revision = 0,
+  loading = false;
+async function syncList() {
+  if (
+    !state ||
+    loading ||
+    modal.open ||
+    document.hidden ||
+    !["keys", "links"].includes(tab)
+  )
+    return;
+  const rev = revision,
+    view = tab;
+  loading = true;
+  try {
+    const next = await api("dashboard");
+    if (
+      rev !== revision ||
+      modal.open ||
+      view !== tab ||
+      document.hidden ||
+      !$("#syncTime")
+    )
+      return;
+    const changed =
+      JSON.stringify(state[tab]) !== JSON.stringify(next[tab]) ||
+      JSON.stringify(state.blocks) !== JSON.stringify(next.blocks);
+    state = next;
+    if (changed) {
+      if (tab === "keys") $(".stats").innerHTML = statsHTML();
+      rows();
+    }
+    $("#syncTime").textContent =
+      "Cập nhật " + new Date().toLocaleTimeString("vi-VN");
+  } catch {
+    if ($("#syncTime")) $("#syncTime").textContent = "Chưa đồng bộ được";
+  } finally {
+    loading = false;
+  }
+}
+if (location.pathname === "/admin") {
+  setInterval(syncList, 10000);
+  document.addEventListener("visibilitychange", syncList);
+  window.addEventListener("focus", syncList);
+}
 async function refresh() {
-  state = await api("dashboard");
+  const rev = ++revision;
+  const next = await api("dashboard");
+  if (rev !== revision) return;
+  state = next;
   $("#account").textContent = "Đăng xuất";
   $("#account").onclick = async (e) => {
     e.preventDefault();
@@ -327,6 +394,14 @@ function status(k) {
         ? "Hết hạn"
         : "Whitelist";
 }
+function statsHTML() {
+  return ["Tổng key", "Whitelist", "Blacklist", "Hết hạn"]
+    .map(
+      (s, i) =>
+        `<div>${icon(["keys", "shield", "blocks", "events"][i])}${s}<strong>${state.keys.filter((k) => !i || status(k) === s).length}</strong></div>`,
+    )
+    .join("");
+}
 function draw() {
   $("nav").innerHTML = Object.entries(sections)
     .map(([id, [t]]) =>
@@ -334,15 +409,10 @@ function draw() {
     )
     .join("");
   const [title, action] = sections[tab];
-  const counts = ["Tổng key", "Whitelist", "Blacklist", "Hết hạn"]
-    .map(
-      (s, i) =>
-        `<div>${icon(["keys", "shield", "blocks", "events"][i])}${s}<strong>${state.keys.filter((k) => !i || status(k) === s).length}</strong></div>`,
-    )
-    .join("");
   document.body.classList.add("admin");
   main.innerHTML = `<div class="top"><h1>${title}</h1>${action ? btn("+ " + action, "new", "", "primary") : btn("Làm mới", "refresh")}</div>
- ${tab === "keys" ? '<section class="stats">' + counts + "</section>" : ""}
+ ${tab === "keys" ? '<section class="stats">' + statsHTML() + "</section>" : ""}
+ ${["keys", "links"].includes(tab) ? '<div class="listTools"><small id="syncTime">Tự cập nhật mỗi 10 giây</small>' + btn("Làm mới", "refresh") + "</div>" : tab === "events" ? '<div class="listTools"><small>100 mục gần nhất</small>' + btn("Xóa tất cả", "clearlog", "", "danger") + "</div>" : ""}
  <div class="tools">${icon("search")}<input id="search" type="search" aria-label="Tìm kiếm" placeholder="${tab === "keys" ? "Tìm key, ghi chú, thiết bị…" : "Tìm kiếm…"}">
  ${tab === "keys" ? '<select id="filter" aria-label="Trạng thái"><option>Tất cả</option><option>Whitelist</option><option>Blacklist</option><option>Hết hạn</option><option>Thiết bị bị chặn</option></select>' : ""}
  </div><section class="panel"></section>`;
@@ -351,7 +421,7 @@ function draw() {
   rows();
 }
 function rows() {
-  const q = $("#search").value.toLowerCase(),
+  const q = $("#search").value.trim().toLowerCase(),
     s = $("#filter")?.value;
   $(".panel").innerHTML =
     state[tab]
@@ -380,7 +450,13 @@ function rows() {
               : r.unreadable
                 ? "<small>Kiểm tra lại khóa mã hóa trên Render hoặc nhập key gốc.</small>"
                 : "<small>Bản cũ chỉ lưu mã băm. Sau khi người dùng Redeem hoặc kiểm tra thành công, tải lại trang để xem đủ key.</small>") +
-            (r.label ? "<small>" + esc(r.label) + "</small>" : "");
+            "<small>" +
+            esc(
+              r.link
+                ? r.label || "Qua link"
+                : "Tạo thủ công" + (r.label ? " · " + r.label : ""),
+            ) +
+            "</small>";
           sub =
             (r.device
               ? "Thiết bị #" + r.device.slice(0, 12)
@@ -414,7 +490,8 @@ function rows() {
           actions =
             btn("Lấy link", "showlink", r.id) +
             btn("Sửa", "editlink", r.id) +
-            btn(r.active ? "Tạm dừng" : "Mở lại", "togglelink", r.id);
+            btn(r.active ? "Tạm dừng" : "Mở lại", "togglelink", r.id) +
+            btn("Xóa link", "deletelink", r.id, "danger");
         } else if (tab === "files") {
           title = esc(r.name);
           sub = "Cập nhật " + date(r.updated);
@@ -439,6 +516,7 @@ function rows() {
           sub = r.device;
           actions = btn("Bỏ chặn", "unblock", r.device);
         } else {
+          actions = btn("Xóa", "deletelog", r.id, "danger");
           title = esc(r.action);
           sub = date(r.created);
         }
@@ -549,8 +627,27 @@ document.addEventListener("click", async (e) => {
     }
     if (a === "refresh") await refresh();
     if (a === "close") modal.close();
+    if (a === "deletelog" && confirm("Xóa mục nhật ký này?"))
+      await change("events", { id, action: "delete" });
+    if (
+      a === "clearlog" &&
+      confirm(
+        "Xóa toàn bộ nhật ký, kể cả các mục cũ không hiển thị? Thao tác này không thể hoàn tác.",
+      )
+    )
+      await change("events", { action: "clear", confirm: true });
     if (tab === "links") {
       const link = state.links.find((x) => x.id === id);
+      if (
+        a === "deletelink" &&
+        link &&
+        confirm(
+          "Xóa link “" +
+            link.label +
+            "”? Link sẽ ngừng cấp key. Các key đã cấp vẫn được giữ nguyên.",
+        )
+      )
+        await change("link", { id, action: "delete" });
       if (a === "new") linkForm();
       if (a === "editlink") linkForm(link);
       if (a === "showlink") showLink(id);
