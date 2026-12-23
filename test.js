@@ -160,3 +160,18 @@ test("Worker pages and origin", async () => {
   );
   assert.equal((await request("/api/check")).status, 503);
 });
+test('Cloudflare status and Render error handling',async t=>{
+ const env={API_ORIGIN:'https://key-98a9.onrender.com',EDGE_SECRET:'x'.repeat(48)}
+ const check=()=>worker.fetch(new Request('https://key.qh123.workers.dev/api/status',{headers:{cookie:'private=abc'}}),env)
+ const mock=t.mock.method(globalThis,'fetch',async()=>new Response('<html>502</html>',{status:502,headers:{'x-render-routing':'no-deploy'}}))
+ const failure=await check()
+ assert.equal(failure.status,502)
+ assert.match((await failure.json()).error,/triển khai/)
+ mock.mock.mockImplementation(async(url,opts)=>{
+  assert.equal(opts.headers.cookie,'')
+  return Response.json({error:'Cần đăng nhập'},{status:401})
+ })
+ assert.equal((await (await check()).json()).ok,true)
+ mock.mock.mockImplementation(async()=>new Response('Forbidden',{status:403}))
+ assert.equal((await check()).status,403)
+})

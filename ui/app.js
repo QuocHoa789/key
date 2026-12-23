@@ -1,3 +1,15 @@
+const paths={
+ keys:'M14 12a5 5 0 1 0-2-2L3 19v3h4v-3h3v-3h2z M17 6h.1',
+ files:'M5 2h9l5 5v15H5z M14 2v6h5 M9 13h6 M9 17h4',
+ blocks:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M6 6l12 12',
+ events:'M3 11a9 9 0 1 1 2 7 M3 5v6h6 M12 7v5l3 2',
+ shield:'M12 2 3 6v5q0 7 9 11 9-4 9-11V6z M8 12l3 3 5-6',
+ device:'M2 4h20v13H2z M12 17v4 M8 21h8',
+ arrow:'M3 12h17m-6-6 6 6-6 6',
+ lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 15v2',
+ search:'M16 16l5 5 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0'
+}
+const icon=id=>`<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[id]}"/></svg>`
 const $=s=>document.querySelector(s), main=$('main'),modal=$('dialog'),box=$('#box')
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const date=v=>Number(v)?new Date(Number(v)).toLocaleString('vi-VN'):'Vĩnh viễn'
@@ -11,8 +23,10 @@ function notice(s){
  const t=$('#toast');t.textContent=s;t.hidden=false;clearTimeout(timer);timer=setTimeout(()=>t.hidden=true,3500)
 }
 async function api(route,data){
- const r=await fetch('/api/'+route,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})
- const j=await r.json().catch(()=>({error:'Máy chủ chưa sẵn sàng'}))
+ let r
+ try{r=await fetch('/api/'+route,{...(data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(70000)})}
+ catch(e){throw Error(e.name==='TimeoutError'?'Kết nối quá lâu. Kiểm tra trạng thái trước khi gửi lại.':'Không kết nối được. Kiểm tra mạng rồi thử lại.')}
+ const j=await r.json().catch(()=>({error:'Máy chủ trả sai định dạng (HTTP '+r.status+'). Kiểm tra địa chỉ API.'}))
  if(r.status===401&&state)location.reload()
  if(!r.ok||j.error)throw Error(j.error||'Có lỗi xảy ra')
  return j
@@ -26,11 +40,25 @@ function submit(form,fn){
 }
 function portal(admin){
  main.replaceChildren($('#portal').content.cloneNode(true))
- $('.rings').innerHTML=Array.from({length:28},(_,i)=>`<ellipse cx="170" cy="150" rx="${89+i*4}" ry="${77+i*2}" transform="rotate(${i*4-60} 170 150)"/>`).join('')
- $('#entry h1').textContent=admin?'Đăng nhập':'Kiểm tra key'
- $('#entry p').textContent=admin?'Dùng mật khẩu quản trị để tiếp tục.':'Kiểm tra quyền truy cập mà không gắn thiết bị mới.'
- $('#inputs').innerHTML=admin?field('Mật khẩu quản trị','password','type="password" autocomplete="current-password" required'):field('Key truy cập','key','placeholder="NOA-…" required autocomplete="off"')+field('Mã thiết bị (HWID)','hwid','placeholder="Nhập HWID từ ứng dụng" required')
- $('#entry button').textContent=admin?'Đăng nhập →':'Kiểm tra →'
+ $('.rings').innerHTML=Array.from({length:75},(_,i)=>`<path opacity="${0.16+0.44*Math.sin(Math.PI*i/75)}" d="M-20 ${230+i*4} C 300 ${-170+i*9} 410 ${840-i*5} 750 ${470+i*2} S 1180 ${-90+i*11} 1460 ${370-i*2}"/>`).join('')
+ $('#symbol').innerHTML=icon(admin?'lock':'keys')
+ const c=$('#connection')
+ c.onclick=async()=>{
+ c.disabled=true;c.textContent='Đang kết nối…';c.className=''
+ try{const r=await api('status');if(!r.ok)throw Error('Không có kết nối')
+ c.className='online';c.textContent='Đã kết nối'}
+ catch(e){c.className='offline';c.textContent='Mất kết nối · Thử lại';c.title=e.message
+ if(!$('#entry output').textContent)$('#entry output').textContent=e.message}
+ finally{c.disabled=false}
+ if(c.className==='online'&&$('#entry output').textContent===c.title)$('#entry output').textContent=''
+ }
+ if(!admin)c.click()
+ $('#entry h1').textContent=admin?'Đăng nhập quản trị':'Kiểm tra key'
+ $('#entry p').textContent=admin?'Dùng mật khẩu quản trị để tiếp tục.':'Xem trạng thái và thời hạn của key.'
+ $('#inputs').innerHTML=admin?field('Mật khẩu quản trị','password','type="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required'):field('Key truy cập','key','placeholder="NOA-…" required autocomplete="off"')+field('Mã thiết bị (HWID)','hwid','placeholder="Nhập HWID từ ứng dụng" required')
+ $('#entry button').innerHTML=(admin?'Đăng nhập':'Kiểm tra ngay')+icon('arrow')
+ $('#inputs').querySelectorAll('label').forEach((l,i)=>l.insertAdjacentHTML('beforeend',icon(admin?'lock':i?'device':'keys')))
+ if(!admin)$('#entry').insertAdjacentHTML('beforeend','<small>'+icon('shield')+'Kiểm tra không gắn HWID mới</small>')
  if(admin){$('#account').href='/';$('#account').textContent='Kiểm tra key'}
  submit($('#entry'),async data=>{
  if(admin){await api('login',data);await refresh();return}
@@ -47,12 +75,12 @@ function status(k){
  return k.state==='deny'?'Blacklist':state.blocks.some(b=>b.device===k.device)?'HWID bị chặn':Number(k.expiry)&&Number(k.expiry)<=Date.now()?'Hết hạn':'Whitelist'
 }
 function draw(){
- $('nav').innerHTML=Object.entries(sections).map(([id,[t]])=>btn(t,'tab',id,tab===id?'active':'')).join('')
+ $('nav').innerHTML=Object.entries(sections).map(([id,[t]])=>btn(icon(id)+t,'tab',id,tab===id?'active':'')).join('')
  const [title,action]=sections[tab]
- const counts=['Tổng key','Whitelist','Blacklist','Hết hạn'].map((s,i)=>`<div>${s}<strong>${state.keys.filter(k=>!i||status(k)===s).length}</strong></div>`).join('')
- main.innerHTML=`<div class="top"><h1>${title}</h1>${action?btn('+ '+action,'new','','primary'):btn('Làm mới','refresh')}</div>
+ const counts=['Tổng key','Whitelist','Blacklist','Hết hạn'].map((s,i)=>`<div>${icon(['keys','shield','blocks','events'][i])}${s}<strong>${state.keys.filter(k=>!i||status(k)===s).length}</strong></div>`).join('')
+ document.body.classList.add("admin");main.innerHTML=`<div class="top"><h1>${title}</h1>${action?btn('+ '+action,'new','','primary'):btn('Làm mới','refresh')}</div>
  ${tab==='keys'?'<section class="stats">'+counts+'</section>':''}
- <div class="tools"><input id="search" type="search" aria-label="Tìm kiếm" placeholder="${tab==='keys'?'Tìm ghi chú, 8 ký tự cuối key, mã băm HWID…':'Tìm kiếm…'}">
+ <div class="tools">${icon("search")}<input id="search" type="search" aria-label="Tìm kiếm" placeholder="${tab==='keys'?'Tìm key, ghi chú, HWID…':'Tìm kiếm…'}">
  ${tab==='keys'?'<select id="filter" aria-label="Trạng thái"><option>Tất cả</option><option>Whitelist</option><option>Blacklist</option><option>Hết hạn</option><option>HWID bị chặn</option></select>':''}
  </div><section class="panel"></section>`
  $('#search').oninput=rows;if($('#filter'))$('#filter').onchange=rows;rows()
@@ -72,7 +100,7 @@ function rows(){
  }else if(tab==='blocks'){
  title=esc(r.label)||'Thiết bị bị chặn';sub=r.device;actions=btn('Bỏ chặn','unblock',r.device)
  }else{title=esc(r.action);sub=date(r.created)}
- return `<div class="row"><div class="info"><b>${title}</b><small>${sub}</small></div>${tag?'<span class="badge '+(bad?'red':'')+'">'+tag+'</span>':''}<div class="actions">${actions}</div></div>`
+ return `<div class="row"><span class="rowicon">${icon(tab)}</span><div class="info"><b>${title}</b><small>${sub}</small></div>${tag?'<span class="badge '+(bad?'red':'')+'">'+tag+'</span>':''}<div class="actions">${actions}</div></div>`
  }).join('')||'<div class="empty">Chưa có dữ liệu phù hợp.</div>'
 }
 function openForm(title,body,save,fn){
@@ -126,5 +154,10 @@ document.addEventListener('click',async e=>{
  if(a==='remove'&&confirm('Xóa vĩnh viễn?'))await change(k?'key':'file',{id,action:'delete'})
  }catch(err){notice(err.message)}
 })
-if(location.pathname==='/admin')refresh().catch(e=>{portal(true);if(e.message!=='Cần đăng nhập')notice(e.message)})
+if(location.pathname==='/admin'){
+ main.innerHTML='<div class="empty">Đang kiểm tra phiên đăng nhập…</div>'
+ refresh().catch(e=>{portal(true);const c=$('#connection')
+ if(e.message==='Cần đăng nhập'){c.className='online';c.textContent='Đã kết nối'}
+ else{c.title=e.message;c.textContent='Mất kết nối · Thử lại';c.className='offline';$('#entry output').textContent=e.message}})
+}
 else portal(false)

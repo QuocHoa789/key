@@ -28,15 +28,15 @@ mongodb+srv://noa_app:MAT_KHAU@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=ma
 | EDGE_SECRET | Chuỗi ngẫu nhiên riêng từ 32 ký tự. Có thể tạo bằng Generate hoặc openssl rand -hex 32. Giữ bản sao cho Worker. |
 
 4. Tạo service. Mở Connect → Outbound. Sao chép tất cả dải IP hiển thị, gồm phần /xx. Trên Atlas vào Network Access → IP Access List → Add IP Address và thêm từng dải. Không cần mở 0.0.0.0/0. Khi các mục Active, nếu lần deploy đầu lỗi thì chọn Manual Deploy → Deploy latest commit.
-5. Mở https://TEN-API.onrender.com/health. Phản hồi {"ok":true} nghĩa là backend kết nối được MongoDB. Đường dẫn gốc Render trả 403 là bình thường. Trang web mở qua Worker.
-6. Nếu đã có backend cũ, cập nhật code và lockfile, thay DATABASE_URL bằng MONGODB_URI, giữ nguyên EDGE_SECRET và ADMIN_PASSWORD. Không đặt LOCAL trên Render. Nếu URL và EDGE_SECRET không đổi, Worker cũ vẫn dùng được.
+5. Mở https://key-98a9.onrender.com/health. Phản hồi {"ok":true} nghĩa là backend kết nối được MongoDB. Đường dẫn gốc Render trả 403 là bình thường. Trang web mở qua Worker.
+6. Nếu đã có backend cũ, cập nhật code và lockfile, thay MONGODB_URI bằng MONGODB_URI, giữ nguyên EDGE_SECRET và ADMIN_PASSWORD. Không đặt LOCAL trên Render. Nếu URL và EDGE_SECRET không đổi, Worker cũ vẫn dùng được.
 7. Có thể chọn New → Blueprint thay cho Web Service. render.yaml tạo web service và EDGE_SECRET tự động. Nhập ADMIN_PASSWORD và MONGODB_URI, thực hiện bước IP như trên rồi lấy EDGE_SECRET trong Environment. Chỉ dùng một cách deploy.
 
 ## 3. Cloudflare
 
-1. Trong Workers & Pages, tạo Worker (ví dụ noa-access), đăng ký subdomain workers.dev nếu được yêu cầu. Chọn Edit code, thay toàn bộ mã mẫu bằng nội dung worker.js ở gốc repo rồi Deploy. File này đã chứa HTML, CSS, JS.
-2. Trong Settings → Variables and Secrets thêm API_ORIGIN loại Text với giá trị https://TEN-API.onrender.com (lấy đúng URL Render, không thêm /api). Thêm EDGE_SECRET loại Secret, giống hệt Render. Lưu và deploy lại. Không đặt ADMIN_PASSWORD hay DATABASE_URL ở Cloudflare.
-3. Mở https://noa-access.SUBDOMAIN.workers.dev/admin và đăng nhập. Dùng URL thật hiển thị trong Workers. Nếu báo 403 Forbidden ngay khi mở admin, kiểm tra EDGE_SECRET. Nếu báo 502, kiểm tra /health và Render Logs.
+1. Vào Workers & Pages → key → Settings → Builds. Kết nối repo GitHub có worker.js và wrangler.toml ở gốc. Nếu đã kết nối thì cập nhật hai file trong repo. Để trống Build command nếu dùng repo riêng cho Worker. Deploy command là npx wrangler deploy. Giữ tên Worker key.
+2. Trong Settings → Variables and Secrets thêm API_ORIGIN loại Text với giá trị https://key-98a9.onrender.com (lấy đúng URL Render, không thêm /api). Thêm EDGE_SECRET loại Secret, giống hệt Render. Lưu và deploy lại. Không đặt ADMIN_PASSWORD hay MONGODB_URI ở Cloudflare.
+3. Mở https://key.qh123.workers.dev/admin và đăng nhập. Dùng URL thật hiển thị trong Workers. Nếu báo 403 Forbidden ngay khi mở admin, kiểm tra EDGE_SECRET. Nếu báo 502, kiểm tra /health và Render Logs.
 4. Tạo một key thử, lưu key ngay. Dùng / để kiểm tra, rồi gọi /api/verify từ ứng dụng. Kiểm tra lại từ HWID khác phải nhận 403. Xóa key thử sau khi xong.
 
 Khi đổi giao diện, sửa ui/ hoặc worker-source.js, chạy npm run build rồi cập nhật lại worker.js. Có thể dùng Wrangler với wrangler.toml thay cho dashboard. Đặt hai biến bằng npx wrangler secret put API_ORIGIN và npx wrangler secret put EDGE_SECRET, sau đó npx wrangler deploy.
@@ -54,7 +54,7 @@ Khi đổi giao diện, sửa ui/ hoặc worker-source.js, chạy npm run build 
 Dùng URL Worker. Không truyền key trong URL. Thay các giá trị mẫu dưới đây.
 
 ```sh
-BASE=https://noa-access.SUBDOMAIN.workers.dev
+BASE=https://key.qh123.workers.dev
 DATA='{"key":"NOA-THAY_KEY","hwid":"device-001"}'
 curl -i "$BASE/api/check" -H 'Content-Type: application/json' -d "$DATA"
 curl -i "$BASE/api/verify" -H 'Content-Type: application/json' -d "$DATA"

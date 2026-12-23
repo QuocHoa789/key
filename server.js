@@ -40,12 +40,12 @@ try {
       .createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 } catch (e) {
-  console.error(
-    "MongoDB:",
-    e.name,
-    e.code ?? "",
-    "Kiểm tra MONGODB_URI, quyền readWrite trên noa và IP Access List của Atlas.",
-  );
+  const reason = e.code === 18 || e.code === 8000 ? 'Kiểm tra database user và password đã mã hóa trong URI.'
+    : e.code === 13 ? 'Database user cần quyền readWrite trên noa.'
+    : e.name === 'MongoParseError' ? 'Sai định dạng MONGODB_URI.'
+    : e.name === 'MongoServerSelectionError' ? 'Kiểm tra các dải Outbound Render trong Atlas IP Access List, hostname và trạng thái cluster.'
+    : 'Kiểm tra MONGODB_URI, quyền readWrite trên noa và mạng.'
+  console.error('MongoDB startup failed', e.name, e.code ?? '', reason)
   process.exit(1);
 }
 const licenses = db.collection("licenses"),
@@ -137,7 +137,7 @@ createServer(async (req, res) => {
     const path = req.url.split("?")[0],
       post = req.method === "POST",
       now = Date.now();
-    if (path === "/health") {
+    if (path === "/health" || path === "/api/status") {
       await db.command({ ping: 1 });
       return send({ ok: true });
     }
