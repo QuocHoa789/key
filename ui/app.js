@@ -187,6 +187,8 @@ function submit(form, fn) {
     e.preventDefault();
     const button = form.querySelector(".primary");
     button.disabled = true;
+    const rbButton = form.querySelector("#robloxPair");
+    if (rbButton) rbButton.disabled = true;
     const resetButton = form.querySelector("#resetHwid");
     if (resetButton) resetButton.disabled = true;
     const verifyButton = form.querySelector("#verifyKey");
@@ -202,6 +204,7 @@ function submit(form, fn) {
       button.disabled = false;
       if (verifyButton) verifyButton.disabled = false;
       if (resetButton) resetButton.disabled = false;
+      if (rbButton) rbButton.disabled = false;
     }
   };
 }
@@ -261,7 +264,7 @@ function portal(admin) {
   if (!admin) {
     $("#entry .primary").insertAdjacentHTML(
       "afterend",
-      '<div class="keyTools"><button id="verifyKey" type="submit">Kiểm tra key</button><button id="resetHwid" type="submit">Reset HWID</button></div>',
+      '<div class="keyTools"><button id="verifyKey" type="submit">Kiểm tra key</button><button id="resetHwid" type="submit">Reset HWID</button></div><button type="submit" id="robloxPair">Ghép Roblox</button><div id="rbCode" hidden><label>Mã dùng một lần · 5 phút<input readonly autocomplete="off" spellcheck="false"></label><button type="button">Sao chép mã</button></div>',
     );
     $("#entry").insertAdjacentHTML(
       "beforeend",
@@ -269,7 +272,18 @@ function portal(admin) {
         icon("shield") +
         "Dùng Reset HWID trên trình duyệt đã Redeem trước khi chuyển thiết bị. Nếu mất thiết bị, hãy liên hệ quản trị viên.</small>",
     );
+    $("#rbCode button").onclick = async () => {
+      const input = $("#rbCode input");
+      try {
+        await navigator.clipboard.writeText(input.value);
+        notice("Đã sao chép mã ghép");
+      } catch {
+        input.select();
+      }
+    };
     $("#inputs input").oninput = () => {
+      $("#rbCode").hidden = true;
+      $("#rbCode input").value = "";
       $("#entry output").textContent = "";
     };
   }
@@ -281,6 +295,27 @@ function portal(admin) {
     if (admin) {
       await api("login", data);
       await refresh();
+      return;
+    }
+    $("#rbCode").hidden = true;
+    $("#rbCode input").value = "";
+    if (trigger?.id === "robloxPair") {
+      const raw = data.key.trim();
+      const { pair } = await api(
+        "roblox-pair",
+        await proof(raw, "/api/roblox-pair"),
+      );
+      if ($("#inputs input").value.trim() !== raw) return;
+      $("#rbCode input").value = pair;
+      $("#rbCode").hidden = false;
+      $("#entry output").textContent =
+        "Nhập mã cùng key trong script lần đầu. Không chia sẻ mã này.";
+      setTimeout(() => {
+        if ($("#rbCode input")?.value === pair) {
+          $("#rbCode input").value = "";
+          $("#rbCode").hidden = true;
+        }
+      }, 300000);
       return;
     }
     if (trigger?.id === "resetHwid") {
@@ -459,11 +494,19 @@ function rows() {
             "</small>";
           sub =
             (r.device
-              ? "Thiết bị #" + r.device.slice(0, 12)
+              ? (r.binding === "roblox" ? "Roblox #" : "Thiết bị #") +
+                r.device.slice(0, 12)
               : "Chưa kích hoạt") +
             " · " +
             r.hits +
             " lượt · " +
+            (r.rbSeen
+              ? r.rbUntil > Date.now() &&
+                r.state === "allow" &&
+                (!r.expiry || r.expiry > Date.now())
+                ? "Roblox vừa xác nhận · "
+                : "Roblox đã ngắt · "
+              : "") +
             date(r.expiry);
           tag = status(r);
           bad = tag !== "Whitelist";
@@ -711,7 +754,7 @@ document.addEventListener("click", async (e) => {
     if (a === "manage")
       openForm(
         k.key || "Đuôi key · " + k.hint,
-        `<p>${esc(k.label)}<br>Tạo lúc ${date(k.created)}<br>Lần cuối · ${k.lastuse ? date(k.lastuse) : "Chưa dùng"}<br>Hạn · ${date(k.expiry)}<br>Mã băm thiết bị · ${k.device || "Chưa gắn"}${k.device && !k.binding ? "<br>Key HWID cũ. Đặt lại thiết bị trước khi Redeem." : ""}</p><div class="actions">${btn("Đổi hạn", "expiry", id) + (k.device ? btn("Đặt lại thiết bị", "reset", id) + btn("Chặn thiết bị", "ban", id) : "") + btn("Xóa key", "remove", id, "red")}</div>`,
+        `<p>${esc(k.label)}<br>Tạo lúc ${date(k.created)}<br>Roblox · ${k.rbSeen ? date(k.rbSeen) : "Chưa có phiên"}<br>Lần cuối · ${k.lastuse ? date(k.lastuse) : "Chưa dùng"}<br>Hạn · ${date(k.expiry)}<br>Mã băm thiết bị · ${k.device || "Chưa gắn"}${k.device && !k.binding ? "<br>Key HWID cũ. Đặt lại thiết bị trước khi Redeem." : ""}</p><div class="actions">${btn("Đổi hạn", "expiry", id) + (k.device ? btn("Đặt lại thiết bị", "reset", id) + btn("Chặn thiết bị", "ban", id) : "") + btn("Xóa key", "remove", id, "red")}</div>`,
       );
     if (a === "expiry")
       openForm("Đặt lại thời hạn", days, "Lưu", (b) =>

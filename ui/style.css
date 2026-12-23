@@ -142,3 +142,6 @@ dialog h2{overflow-wrap:anywhere}
 .listTools button{font-size:13px;padding:8px 12px}
 button.danger{color:#ffadbb;background:#311b27;border-color:#553042}
 @media(max-width:1200px){.row:has([data-do=deletelink]){flex-wrap:wrap}.row:has([data-do=deletelink]) .actions{width:100%}}
+#robloxPair,#rbCode button{width:100%;margin-top:10px;height:44px}
+#rbCode{margin:14px 0;padding:12px;background:#151326;border:1px solid #453b65;border-radius:14px;text-align:left}
+#rbCode input{font:13px monospace;user-select:all;color:#d8d0ff}

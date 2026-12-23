@@ -41,6 +41,10 @@ try {
       .collection("licenses")
       .createIndexes([
         { key: { digest: 1 }, unique: true },
+        {
+          key: { rbToken: 1 },
+          partialFilterExpression: { rbToken: { $type: "string" } },
+        },
         { key: { created: -1 } },
       ]),
     db.collection("links").createIndex({ created: -1 }),
@@ -201,6 +205,7 @@ function newKey() {
 const signedRoutes = [
   "/api/redeem",
   "/api/reset-hwid",
+  "/api/roblox-pair",
   "/api/verify-key",
   "/api/verify",
   "/api/check",
@@ -270,10 +275,23 @@ async function verify(b, path) {
     device: redeem ? { $in: [null, device] } : device,
     $or: [{ expiry: 0 }, { expiry: { $gt: now } }],
   };
+  if (path === "/api/roblox-pair") {
+    const pair = uid();
+    const linked = await licenses.findOneAndUpdate(
+      { ...filter, binding: "p256", rbDevice: null },
+      { $set: { pairHash: hash(pair), pairUntil: now + 300000 } },
+    );
+    check(
+      linked,
+      "Dùng trình duyệt đã Redeem. Nếu đã ghép Roblox, cần reset trước khi đổi máy.",
+      403,
+    );
+    return { pair, seconds: 300 };
+  }
   const row = await licenses.findOneAndUpdate(
     filter,
     reset
-      ? { $set: { device: null, binding: null } }
+      ? { $set: clearBinding }
       : { $set: { device, lastuse: now, binding: "p256" }, $inc: { hits: 1 } },
     { projection: { expiry: 1, device: 1, id: 1, sealed: 1 } },
   );
@@ -544,7 +562,114 @@ async function shorten(service, dest, secret) {
     );
   }
 }
-const version = "vexzkey-v13";
+// One active lease per license. The client receives a new bearer token on each check.
+const leaseMs = 150000;
+const clearRoblox = {
+  rbToken: null,
+  rbUntil: 0,
+  rbSeen: 0,
+  pairHash: null,
+  pairUntil: 0,
+};
+const clearBinding = {
+  device: null,
+  binding: null,
+  rbDevice: null,
+  ...clearRoblox,
+};
+function activeLicense(now) {
+  return { state: "allow", $or: [{ expiry: 0 }, { expiry: { $gt: now } }] };
+}
+async function roblox(b, heartbeat) {
+  const now = Date.now();
+  const next = randomBytes(32).toString("hex");
+  const lease = {
+    rbToken: hash(next),
+    rbUntil: now + leaseMs,
+    rbSeen: now,
+    lastuse: now,
+  };
+  let row;
+  if (heartbeat) {
+    const token = str(b.token, 64);
+    check(/^[a-f0-9]{64}$/.test(token), "Mã phiên không hợp lệ", 403);
+    const filter = {
+      rbToken: hash(token),
+      rbUntil: { $gt: now },
+      ...activeLicense(now),
+    };
+    const current = await licenses.findOne(filter, {
+      projection: { device: 1, rbDevice: 1 },
+    });
+    check(
+      current && current.rbDevice,
+      "Phiên đã hết hạn, bị thay thế hoặc key đã bị thu hồi.",
+      403,
+    );
+    check(
+      !(await blocks.findOne({
+        _id: { $in: [current.device, current.rbDevice] },
+      })),
+      "Thiết bị đã bị chặn",
+      403,
+    );
+    row = await licenses.findOneAndUpdate(
+      { ...filter, _id: current._id },
+      { $set: lease },
+      { projection: { expiry: 1 } },
+    );
+  } else {
+    const key = str(b.key, 100),
+      digest = hash(key),
+      installation = str(b.installation, 64);
+    check(/^[a-f0-9]{64}$/.test(installation), "Mã cài đặt không hợp lệ");
+    const rbDevice = hash("roblox:" + installation);
+    const current = await licenses.findOne({ digest, ...activeLicense(now) });
+    check(current, "Key không tồn tại, bị khóa hoặc hết hạn.", 403);
+    check(
+      !(await blocks.findOne({
+        _id: { $in: [rbDevice, current.device].filter(Boolean) },
+      })),
+      "Thiết bị đã bị chặn",
+      403,
+    );
+    const filter = {
+      _id: current._id,
+      digest,
+      ...activeLicense(now),
+      device: current.device ?? null,
+      rbDevice: current.rbDevice ?? null,
+    };
+    const patch = { ...lease, rbDevice, pairHash: null, pairUntil: 0 };
+    if (!current.device) {
+      Object.assign(patch, { device: rbDevice, binding: "roblox" });
+    } else if (current.rbDevice !== rbDevice) {
+      check(
+        current.binding === "p256" && !current.rbDevice,
+        "Key đã liên kết với thiết bị khác.",
+        403,
+      );
+      check(
+        typeof b.pair === "string" && /^[a-f0-9]{32}$/.test(b.pair),
+        "Hãy lấy mã Ghép Roblox trên trình duyệt đã Redeem.",
+        403,
+      );
+      filter.pairHash = hash(b.pair);
+      filter.pairUntil = { $gt: now };
+    }
+    if (!current.sealed) patch.sealed = seal(current.id, key);
+    row = await licenses.findOneAndUpdate(
+      filter,
+      { $set: patch, $inc: { hits: 1 } },
+      { projection: { expiry: 1 } },
+    );
+  }
+  check(row, "Phiên đã thay đổi hoặc mã ghép không hợp lệ. Hãy thử lại.", 403);
+  const ttlMs = Math.min(leaseMs, (row.expiry || now + leaseMs) - now);
+  return { valid: true, token: next, expiry: row.expiry, interval: 60, ttlMs };
+}
+
+const version = "vexzkey-v14";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -560,6 +685,10 @@ for (const [file, type] of [
     ui.set(route, resource);
   }
 }
+ui.set("/api/sdk", {
+  type: "text/plain",
+  body: readFileSync(new URL("./sdk.lua", import.meta.url), "utf8"),
+});
 const server = createServer(
   {
     requestTimeout: 90000,
@@ -886,6 +1015,14 @@ const server = createServer(
         );
         return send({ ...result, claim: receipt });
       }
+      if (
+        post &&
+        (path === "/api/roblox-verify" || path === "/api/roblox-heartbeat")
+      ) {
+        const heartbeat = path.endsWith("heartbeat");
+        limit((heartbeat ? "beat:" : "rb:") + ip, heartbeat ? 120 : 20);
+        return send(await roblox(b, heartbeat));
+      }
       if (post && path === "/api/exists") {
         limit("exists:" + ip, 30);
         return send({
@@ -947,7 +1084,19 @@ const server = createServer(
         limit("dash:" + ip, 60);
         const [keys, docs, blocked, log, campaigns] = await Promise.all([
           licenses
-            .find({}, { projection: { digest: 0, _id: 0 } })
+            .find(
+              {},
+              {
+                projection: {
+                  digest: 0,
+                  _id: 0,
+                  rbToken: 0,
+                  pairHash: 0,
+                  pairUntil: 0,
+                  rbDevice: 0,
+                },
+              },
+            )
             .sort({ created: -1 })
             .toArray(),
           files
@@ -1103,9 +1252,13 @@ const server = createServer(
           row = await licenses.findOneAndDelete({ _id: id });
         else {
           let patch;
-          if (["allow", "deny"].includes(action)) patch = { state: action };
+          if (["allow", "deny"].includes(action))
+            patch =
+              action === "deny"
+                ? { state: action, ...clearRoblox }
+                : { state: action };
           else if (action === "expiry") patch = { expiry: expiry() };
-          else if (action === "device") patch = { device: null, binding: null };
+          else if (action === "device") patch = clearBinding;
           else check(false);
           row = await licenses.findOneAndUpdate({ _id: id }, { $set: patch });
         }
@@ -1131,6 +1284,11 @@ const server = createServer(
             { _id: device },
             { $set: { device, label: label() } },
             { upsert: true },
+          );
+        if (b.remove !== true)
+          await licenses.updateMany(
+            { $or: [{ device }, { rbDevice: device }] },
+            { $set: clearRoblox },
           );
         await audit(
           (b.remove === true ? "Bỏ chặn " : "Chặn ") + device.slice(0, 12),
