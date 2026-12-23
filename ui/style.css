@@ -125,3 +125,8 @@ nav:empty{display:none}
 #entry small svg{flex:none;margin-top:2px}
 #entry output.good:not(:empty){padding:12px;background:#14322c;border-radius:12px}
 @media(max-width:380px){nav button{font-size:11px;padding-inline:1px}}
+.brand span{color:#b49bff;font-weight:750;margin-left:-9px}
+.license{font:600 14px/1.55 ui-monospace,monospace;letter-spacing:.15px;color:#e1d9ff;user-select:all;overflow-wrap:anywhere}
+dialog h2{overflow-wrap:anywhere}
+@media(max-width:1160px){.row:has(.license){flex-wrap:wrap}.row:has(.license) .actions{width:100%}}
+@media(max-width:460px){.row:has(.license) .info{flex-basis:100%}.row:has(.license) .actions button{padding:9px 6px}.row:has(.license) .badge{order:-1}}

@@ -1,5 +1,9 @@
 import { createServer } from "node:http";
 import {
+  createCipheriv,
+  createDecipheriv,
+  hkdfSync,
+  scryptSync,
   webcrypto,
   randomInt,
   randomBytes,
@@ -27,7 +31,7 @@ try {
   client = new MongoClient(MONGODB_URI, {
     maxPoolSize: 10,
     serverSelectionTimeoutMS: 15000,
-    appName: "NoaAccess",
+    appName: "VexzKey",
   });
   await client.connect();
   db = client.db("noa");
@@ -80,9 +84,78 @@ function str(v, n = 120, min = 1) {
   );
   return v.trim();
 }
+const MAX_FILE = 10 * 1024 * 1024;
+const dedicated = process.env.KEY_ENCRYPTION_KEY;
+if (dedicated && Buffer.byteLength(dedicated) < 32)
+  throw Error("KEY_ENCRYPTION_KEY cần ít nhất 32 byte");
+if (process.env.PROXY_ONLY === "1" && !local && !(EDGE_SECRET?.length >= 32))
+  throw Error("PROXY_ONLY cần EDGE_SECRET");
+const keyring = new Map();
+for (const [name, secret] of [
+  ["vault", dedicated],
+  ["edge", EDGE_SECRET?.length >= 32 ? EDGE_SECRET : null],
+]) {
+  if (secret)
+    keyring.set(
+      name,
+      hkdfSync("sha256", secret, "vexzkey-v6", "license-display", 32),
+    );
+}
+keyring.set("password", scryptSync(ADMIN_PASSWORD, "vexzkey-backup-v6", 32));
+function seal(id, value) {
+  const source = keyring.keys().next().value,
+    iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", keyring.get(source), iv);
+  cipher.setAAD(Buffer.from(id));
+  const data = Buffer.concat([
+    cipher.update(value, "utf8"),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  return { source, iv: iv.toString("base64"), data: data.toString("base64") };
+}
+function displayKey({ sealed, ...row }) {
+  let key = null;
+  if (sealed) {
+    try {
+      const bytes = Buffer.from(sealed.data, "base64");
+      const dec = createDecipheriv(
+        "aes-256-gcm",
+        keyring.get(sealed.source),
+        Buffer.from(sealed.iv, "base64"),
+      );
+      dec.setAAD(Buffer.from(row.id));
+      dec.setAuthTag(bytes.subarray(-16));
+      key = Buffer.concat([
+        dec.update(bytes.subarray(0, -16)),
+        dec.final(),
+      ]).toString("utf8");
+    } catch {}
+  }
+  return { ...row, key, unreadable: Boolean(sealed && !key) };
+}
+let active = 0,
+  heavy = 0,
+  healthUntil = 0;
+function reserve(res, large = false) {
+  check(large ? heavy < 3 : active < 64, "Máy chủ đang bận. Hãy thử lại.", 503);
+  if (large) heavy++;
+  else active++;
+  let released = false;
+  const free = () => {
+    if (!released) {
+      released = true;
+      if (large) heavy--;
+      else active--;
+    }
+  };
+  res.once("finish", free);
+  res.once("close", free);
+}
 const rates = new Map();
 function limit(id, n) {
   const now = Date.now();
+  check(rates.has(id) || rates.size < 25000, "Quá nhiều yêu cầu", 429);
   if (!rates.has(id) || rates.get(id).end < now)
     rates.set(id, { count: 0, end: now + 60000 });
   check(++rates.get(id).count <= n, "Thử lại sau một phút", 429);
@@ -219,7 +292,7 @@ async function verify(b, path) {
 }
 const cookies = local ? "noa" : "__Host-noa";
 // Load only the public UI. Secrets, test files and server source stay private.
-const version = "noa-render-v5";
+const version = "vexzkey-v6";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -235,290 +308,391 @@ for (const [file, type] of [
     ui.set(route, resource);
   }
 }
-createServer(async (req, res) => {
-  res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("X-Noa-Version", version);
-  res.setHeader("Cache-Control", "private, no-store");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader(
-    "Content-Security-Policy",
-    "default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-  );
-  const send = (data, type = "application/json") => {
-    res.setHeader("Content-Type", type + "; charset=utf-8");
-    res.end(type === "application/json" ? JSON.stringify(data) : data);
-  };
-  try {
-    const path = req.url.split("?")[0],
-      post = req.method === "POST",
-      now = Date.now();
-    if (path === "/health" || path === "/api/status") {
-      await db.command({ ping: 1 });
-      return send({ ok: true });
-    }
-    if (!post && ["GET", "HEAD"].includes(req.method)) {
-      if (path === "/version") return send(version, "text/plain");
-      if (path === "/admin/") {
-        res.writeHead(308, { Location: "/admin" });
-        return res.end();
-      }
-      const resource = ui.get(path);
-      if (resource) return send(resource.body, resource.type);
-    }
-    check(
-      path.startsWith("/api/") || path.startsWith("/raw/"),
-      "Không tìm thấy",
-      404,
+const server = createServer(
+  {
+    requestTimeout: 90000,
+    headersTimeout: 12000,
+    keepAliveTimeout: 5000,
+    maxHeaderSize: 16384,
+    connectionsCheckingInterval: 5000,
+  },
+  async (req, res) => {
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-VexzKey-Version", version);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     );
-    check(post || req.method === "GET", "Method", 405);
-    if (post && req.headers.origin) {
-      const origin = (local ? "http://" : "https://") + req.headers.host;
-      check(req.headers.origin === origin, "Nguồn yêu cầu không hợp lệ", 403);
-    }
-    // EDGE_SECRET authenticates forwarded IP metadata only. Both hosts require
-    // identical admin sessions and key checks, even on requests via the proxy.
-    const trustedProxy =
-      EDGE_SECRET?.length >= 32 &&
-      same(req.headers["x-edge-secret"], EDGE_SECRET);
-    const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim();
-    const candidates = local
-      ? []
-      : [
-          trustedProxy ? req.headers["x-client-ip"] : null,
-          req.headers["cf-connecting-ip"],
-          forwarded,
-        ];
-    const ip =
-      candidates.find((x) => typeof x === "string" && isIP(x)) ||
-      req.socket.remoteAddress;
-    limit(ip, 180);
-    let b = {};
-    if (post) {
-      check(
-        req.headers["content-type"]?.split(";")[0] === "application/json",
-        "Cần JSON",
-        415,
-      );
-      let size = 0,
-        parts = [];
-      for await (const p of req) {
-        size += p.length;
-        check(size <= 6500000, "File quá lớn", 413);
-        parts.push(p);
-      }
-      try {
-        b = JSON.parse(Buffer.concat(parts).toString());
-      } catch {
-        check(false);
-      }
-      check(b && typeof b === "object");
-    }
-    const token = hash(
-      ADMIN_PASSWORD +
-        "|" +
-        (req.headers.cookie
-          ?.split(/; */)
-          .find((i) => i.startsWith(cookies + "="))
-          ?.slice(cookies.length + 1) || ""),
-    );
-    function cookie(v, age) {
-      res.setHeader(
-        "Set-Cookie",
-        cookies +
-          "=" +
-          v +
-          "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
-          age +
-          (local ? "" : "; Secure"),
-      );
-    }
-    if (path === "/api/login" && post) {
-      limit("login" + ip, 8);
-      limit("login:global", 60);
-      check(
-        same(str(b.password, 512), ADMIN_PASSWORD.trim()),
-        "Sai mật khẩu",
-        401,
-      );
-      const secret = uid() + uid();
-      await sessions.insertOne({
-        _id: hash(ADMIN_PASSWORD + "|" + secret),
-        expiresAt: new Date(now + 28800000),
-      });
-      cookie(secret, 28800);
-      return send({ ok: true });
-    }
-    if (post && path === "/api/exists") {
-      limit("exists:" + ip, 30);
-      return send({
-        exists: Boolean(
-          await licenses.findOne(
-            { digest: hash(str(b.key, 100)) },
-            { projection: { _id: 1 } },
-          ),
-        ),
-      });
-    }
-    if (post && path === "/api/challenge") {
-      limit("proof:" + ip, 45);
-      return send(await issue(b));
-    }
-    if (post && signedRoutes.includes(path)) return send(await verify(b, path));
-    if (/^\/raw\/[a-f0-9]{32}$/.test(path)) {
-      const f = await files.findOne({ _id: path.slice(5) });
-      check(f, "Không tìm thấy file", 404);
-      if (f.scope === "private") {
-        check(post, "Cần xác thực thiết bị", 403);
-        await verify(b, path);
-      }
-      return send(f.body, "text/plain");
-    }
-    check(
-      await sessions.findOne({ _id: token, expiresAt: { $gt: new Date(now) } }),
-      "Cần đăng nhập",
-      401,
-    );
-    if (path === "/api/logout" && post) {
-      await sessions.deleteOne({ _id: token });
-      cookie("", 0);
-      return send({ ok: true });
-    }
-    if (path === "/api/dashboard") {
-      const [keys, docs, blocked, log] = await Promise.all([
-        licenses
-          .find({}, { projection: { digest: 0, _id: 0 } })
-          .sort({ created: -1 })
-          .toArray(),
-        files
-          .find({}, { projection: { body: 0, _id: 0 } })
-          .sort({ updated: -1 })
-          .toArray(),
-        blocks.find({}, { projection: { _id: 0 } }).toArray(),
-        events
-          .find({}, { projection: { _id: 0 } })
-          .sort({ created: -1 })
-          .limit(100)
-          .toArray(),
-      ]);
-      return send({ keys, files: docs, blocks: blocked, events: log });
-    }
-    check(post, "Không tìm thấy", 404);
-    const id = b.id === undefined ? uid() : str(b.id, 32);
-    check(/^[a-f0-9]{32}$/.test(id));
-    const expiry = () => {
-      check(Number.isInteger(b.days) && b.days >= 0 && b.days <= 36500);
-      return b.days ? now + b.days * 86400000 : 0;
+    const send = (data, type = "application/json") => {
+      res.setHeader("Content-Type", type + "; charset=utf-8");
+      res.end(type === "application/json" ? JSON.stringify(data) : data);
     };
-    const label = () => str(b.label ?? "", 80, 0);
+    try {
+      const path = req.url.split("?")[0],
+        post = req.method === "POST",
+        now = Date.now();
+      if (path === "/health" && !post) {
+        if (healthUntil < Date.now()) {
+          await db.command({ ping: 1 });
+          healthUntil = Date.now() + 5000;
+        }
+        return send({ ok: true });
+      }
+      const trustedProxy =
+        EDGE_SECRET?.length >= 32 &&
+        same(req.headers["x-edge-secret"], EDGE_SECRET);
+      if (!local && process.env.PROXY_ONLY === "1")
+        check(trustedProxy, "Chỉ truy cập qua Cloudflare", 403);
+      const forwarded = req.headers["x-forwarded-for"]
+        ?.split(",")
+        .at(-1)
+        ?.trim();
+      const candidates = local
+        ? []
+        : [
+            trustedProxy ? req.headers["x-client-ip"] : null,
+            req.headers["cf-connecting-ip"],
+            forwarded,
+          ];
+      const ip =
+        candidates.find((x) => typeof x === "string" && isIP(x)) ||
+        req.socket.remoteAddress;
+      limit(ip, 240);
 
-    if (path === "/api/create") {
-      const count = b.count ?? 1,
-        keys = [],
-        end = expiry(),
-        device = null,
-        note = label();
-      check(Number.isInteger(count) && count >= 1 && count <= 50);
-      const docs = [];
-      for (let i = 0; i < count; i++) {
-        const k = newKey(),
-          id = uid();
-        keys.push(k);
-        docs.push({
-          _id: id,
-          id,
-          digest: hash(k),
-          hint: k.slice(-8),
-          label: note,
-          state: "allow",
-          device,
-          expiry: end,
-          created: now,
-          hits: 0,
-          lastuse: null,
+      reserve(res);
+      if (path === "/api/status" && !post) {
+        if (healthUntil < Date.now()) {
+          await db.command({ ping: 1 });
+          healthUntil = Date.now() + 5000;
+        }
+        return send({ ok: true });
+      }
+      if (!post && ["GET", "HEAD"].includes(req.method)) {
+        if (path === "/version") return send(version, "text/plain");
+        if (path === "/admin/") {
+          res.writeHead(308, { Location: "/admin" });
+          return res.end();
+        }
+        const resource = ui.get(path);
+        if (resource) return send(resource.body, resource.type);
+      }
+      check(
+        path.startsWith("/api/") || path.startsWith("/raw/"),
+        "Không tìm thấy",
+        404,
+      );
+      check(post || req.method === "GET", "Method", 405);
+      if (post && req.headers.origin) {
+        const origin = (local ? "http://" : "https://") + req.headers.host;
+        check(req.headers.origin === origin, "Nguồn yêu cầu không hợp lệ", 403);
+      }
+      const token = hash(
+        ADMIN_PASSWORD +
+          "|" +
+          (req.headers.cookie
+            ?.split(/; */)
+            .find((i) => i.startsWith(cookies + "="))
+            ?.slice(cookies.length + 1) || ""),
+      );
+
+      const fileRequest = path === "/api/file";
+      if (fileRequest) {
+        check(post, "Method", 405);
+        limit("file:" + ip, 30);
+        check(
+          await sessions.findOne({
+            _id: token,
+            expiresAt: { $gt: new Date() },
+          }),
+          "Cần đăng nhập",
+          401,
+        );
+        reserve(res, true);
+      }
+      let b = {};
+      if (post) {
+        const type = req.headers["content-type"]?.split(";")[0];
+        const framed = fileRequest && type === "application/octet-stream";
+        check(framed || type === "application/json", "Cần JSON", 415);
+        const max = fileRequest ? MAX_FILE + 4096 : 16384;
+        check(
+          Number(req.headers["content-length"] || 0) <= max,
+          "Yêu cầu quá lớn",
+          413,
+        );
+        let size = 0;
+        const chunks = [];
+        for await (const part of req) {
+          size += part.length;
+          check(size <= max, "Yêu cầu quá lớn", 413);
+          chunks.push(part);
+        }
+        const buf = Buffer.concat(chunks, size);
+        try {
+          const decoder = new TextDecoder("utf-8", {
+            fatal: true,
+            ignoreBOM: true,
+          });
+          if (framed) {
+            const i = buf.indexOf(10);
+            if (i < 1 || i > 4095) throw Error();
+            b = JSON.parse(decoder.decode(buf.subarray(0, i)));
+            b.action = "save";
+            b.body = decoder.decode(buf.subarray(i + 1));
+          } else b = JSON.parse(decoder.decode(buf));
+        } catch {
+          check(false, "Nội dung không hợp lệ");
+        }
+        check(b && typeof b === "object" && !Array.isArray(b));
+      }
+      function cookie(v, age) {
+        res.setHeader(
+          "Set-Cookie",
+          cookies +
+            "=" +
+            v +
+            "; HttpOnly; SameSite=Strict; Path=/; Max-Age=" +
+            age +
+            (local ? "" : "; Secure"),
+        );
+      }
+      if (path === "/api/login" && post) {
+        limit("login" + ip, 8);
+        limit("login:global", 60);
+        check(
+          same(str(b.password, 512), ADMIN_PASSWORD.trim()),
+          "Sai mật khẩu",
+          401,
+        );
+        const secret = uid() + uid();
+        await sessions.insertOne({
+          _id: hash(ADMIN_PASSWORD + "|" + secret),
+          expiresAt: new Date(now + 28800000),
+        });
+        cookie(secret, 28800);
+        return send({ ok: true });
+      }
+      if (post && path === "/api/exists") {
+        limit("exists:" + ip, 30);
+        return send({
+          exists: Boolean(
+            await licenses.findOne(
+              { digest: hash(str(b.key, 100)) },
+              { projection: { _id: 1 } },
+            ),
+          ),
         });
       }
-      await licenses.insertMany(docs);
-      await audit("Tạo " + count + " key · " + note);
-      return send({ keys });
-    }
-    if (path === "/api/key") {
-      const action = b.action;
-      let row;
-      if (action === "delete")
-        row = await licenses.findOneAndDelete({ _id: id });
-      else {
-        let patch;
-        if (["allow", "deny"].includes(action)) patch = { state: action };
-        else if (action === "expiry") patch = { expiry: expiry() };
-        else if (action === "device") patch = { device: null, binding: null };
-        else check(false);
-        row = await licenses.findOneAndUpdate({ _id: id }, { $set: patch });
+      if (post && path === "/api/challenge") {
+        limit("proof:" + ip, 45);
+        return send(await issue(b));
       }
-      check(row, "Không tìm thấy key", 404);
-      await audit(
-        {
-          delete: "Xóa",
-          allow: "Whitelist",
-          deny: "Blacklist",
-          expiry: "Đổi hạn",
-          device: "Đặt lại thiết bị",
-        }[action] +
-          " · " +
-          row.hint,
-      );
-    } else if (path === "/api/block") {
-      const device = str(b.digest, 64);
-      check(device && /^[0-9a-f]{64}$/.test(device));
-      if (b.remove === true) await blocks.deleteOne({ _id: device });
-      else
-        await blocks.updateOne(
-          { _id: device },
-          { $set: { device, label: label() } },
-          { upsert: true },
+      if (post && signedRoutes.includes(path))
+        return send(await verify(b, path));
+      if (/^\/raw\/[a-f0-9]{32}$/.test(path)) {
+        limit("raw:" + ip, 40);
+        const id = path.slice(5);
+        const f = await files.findOne(
+          { _id: id },
+          { projection: { scope: 1, updated: 1 } },
         );
-      await audit(
-        (b.remove === true ? "Bỏ chặn " : "Chặn ") + device.slice(0, 12),
-      );
-    } else if (path === "/api/file") {
-      if (b.action === "read") {
-        const f = await files.findOne({ _id: id }, { projection: { _id: 0 } });
-        check(f, "File đã bị xóa", 404);
-        return send(f);
+
+        check(f, "Không tìm thấy file", 404);
+        if (f.scope === "private") {
+          check(post, "Cần xác thực thiết bị", 403);
+          await verify(b, path);
+        }
+        reserve(res, true);
+        const current = await files.findOne(
+          { _id: id, scope: f.scope, updated: f.updated },
+          { projection: { body: 1 } },
+        );
+        check(current, "File đã thay đổi", 409);
+        return send(current.body, "text/plain");
       }
-      if (b.action === "delete") {
-        await files.deleteOne({ _id: id });
-        await audit("Xóa file · " + id.slice(0, 8));
-      } else {
-        const name = str(b.name);
-        check(
-          ["private", "public"].includes(b.scope) &&
-            typeof b.body === "string" &&
-            !b.body.includes("\0") &&
-            Buffer.byteLength(b.body) <= 1048576,
-          "Chỉ hỗ trợ văn bản UTF-8 tối đa 1 MiB",
-        );
-        const doc = { name, body: b.body, scope: b.scope, updated: now };
-        if (b.id) {
-          check(Number.isSafeInteger(b.updated));
-          doc.updated = Math.max(now, b.updated + 1);
-          check(
-            (
-              await files.updateOne(
-                { _id: id, updated: b.updated },
-                { $set: doc },
-              )
-            ).matchedCount,
-            "File đã thay đổi, hãy mở lại",
-            409,
+      check(
+        await sessions.findOne({
+          _id: token,
+          expiresAt: { $gt: new Date(now) },
+        }),
+        "Cần đăng nhập",
+        401,
+      );
+      if (path === "/api/logout" && post) {
+        await sessions.deleteOne({ _id: token });
+        cookie("", 0);
+        return send({ ok: true });
+      }
+      if (path === "/api/dashboard") {
+        limit("dash:" + ip, 60);
+        const [keys, docs, blocked, log] = await Promise.all([
+          licenses
+            .find({}, { projection: { digest: 0, _id: 0 } })
+            .sort({ created: -1 })
+            .toArray(),
+          files
+            .find({}, { projection: { body: 0, _id: 0 } })
+            .sort({ updated: -1 })
+            .toArray(),
+          blocks.find({}, { projection: { _id: 0 } }).toArray(),
+          events
+            .find({}, { projection: { _id: 0 } })
+            .sort({ created: -1 })
+            .limit(100)
+            .toArray(),
+        ]);
+        return send({
+          keys: keys.map(displayKey),
+          files: docs,
+          blocks: blocked,
+          events: log,
+        });
+      }
+      check(post, "Không tìm thấy", 404);
+      const id = b.id === undefined ? uid() : str(b.id, 32);
+      check(/^[a-f0-9]{32}$/.test(id));
+      const expiry = () => {
+        check(Number.isInteger(b.days) && b.days >= 0 && b.days <= 36500);
+        return b.days ? now + b.days * 86400000 : 0;
+      };
+      const label = () => str(b.label ?? "", 80, 0);
+
+      if (path === "/api/create") {
+        const count = b.count ?? 1,
+          keys = [],
+          end = expiry(),
+          device = null,
+          note = label();
+        check(Number.isInteger(count) && count >= 1 && count <= 50);
+        const docs = [];
+        for (let i = 0; i < count; i++) {
+          const k = newKey(),
+            id = uid();
+          keys.push(k);
+          docs.push({
+            _id: id,
+            id,
+            digest: hash(k),
+            sealed: seal(id, k),
+            hint: k.slice(-8),
+            label: note,
+            state: "allow",
+            device,
+            expiry: end,
+            created: now,
+            hits: 0,
+            lastuse: null,
+          });
+        }
+        await licenses.insertMany(docs);
+        await audit("Tạo " + count + " key · " + note);
+        return send({ keys });
+      }
+      if (path === "/api/key") {
+        const action = b.action;
+        let row;
+        if (action === "restore") {
+          const original = str(b.key, 100);
+          row = await licenses.findOneAndUpdate(
+            { _id: id, digest: hash(original) },
+            { $set: { sealed: seal(id, original) } },
           );
-        } else await files.insertOne({ _id: id, id, ...doc });
-        await audit("Lưu file · " + name + " · " + b.scope);
-      }
-    } else check(false, "Không tìm thấy", 404);
-    send({ ok: true, id });
-  } catch (e) {
-    res.statusCode = e.status || 500;
-    if (!e.status) console.error(e.code || e.name);
-    send({ error: e.status ? e.message : "Lỗi máy chủ" });
-  }
-}).listen(Number(PORT), local ? "127.0.0.1" : "0.0.0.0");
+          check(row, "Key không khớp bản ghi", 400);
+        } else if (action === "delete")
+          row = await licenses.findOneAndDelete({ _id: id });
+        else {
+          let patch;
+          if (["allow", "deny"].includes(action)) patch = { state: action };
+          else if (action === "expiry") patch = { expiry: expiry() };
+          else if (action === "device") patch = { device: null, binding: null };
+          else check(false);
+          row = await licenses.findOneAndUpdate({ _id: id }, { $set: patch });
+        }
+        check(row, "Không tìm thấy key", 404);
+        await audit(
+          {
+            restore: "Lưu lại key",
+            delete: "Xóa",
+            allow: "Whitelist",
+            deny: "Blacklist",
+            expiry: "Đổi hạn",
+            device: "Đặt lại thiết bị",
+          }[action] +
+            " · " +
+            row.hint,
+        );
+      } else if (path === "/api/block") {
+        const device = str(b.digest, 64);
+        check(device && /^[0-9a-f]{64}$/.test(device));
+        if (b.remove === true) await blocks.deleteOne({ _id: device });
+        else
+          await blocks.updateOne(
+            { _id: device },
+            { $set: { device, label: label() } },
+            { upsert: true },
+          );
+        await audit(
+          (b.remove === true ? "Bỏ chặn " : "Chặn ") + device.slice(0, 12),
+        );
+      } else if (path === "/api/file") {
+        if (b.action === "read") {
+          const f = await files.findOne(
+            { _id: id },
+            { projection: { _id: 0 } },
+          );
+          check(f, "File đã bị xóa", 404);
+          return send(f);
+        }
+        if (b.action === "delete") {
+          await files.deleteOne({ _id: id });
+          await audit("Xóa file · " + id.slice(0, 8));
+        } else {
+          const name = str(b.name);
+          if (typeof b.body === "string")
+            check(
+              Buffer.byteLength(b.body) <= MAX_FILE,
+              "File vượt quá 10 MB",
+              413,
+            );
+          check(
+            ["private", "public"].includes(b.scope) &&
+              typeof b.body === "string" &&
+              !b.body.includes("\0") &&
+              Buffer.byteLength(b.body) <= MAX_FILE,
+            "Chỉ hỗ trợ văn bản UTF-8 tối đa 10 MB",
+          );
+          const doc = { name, body: b.body, scope: b.scope, updated: now };
+          if (b.id) {
+            check(Number.isSafeInteger(b.updated));
+            doc.updated = Math.max(now, b.updated + 1);
+            check(
+              (
+                await files.updateOne(
+                  { _id: id, updated: b.updated },
+                  { $set: doc },
+                )
+              ).matchedCount,
+              "File đã thay đổi, hãy mở lại",
+              409,
+            );
+          } else await files.insertOne({ _id: id, id, ...doc });
+          await audit("Lưu file · " + name + " · " + b.scope);
+        }
+      } else check(false, "Không tìm thấy", 404);
+      send({ ok: true, id });
+    } catch (e) {
+      if (res.destroyed || res.writableEnded) return;
+      res.statusCode = e.status || 500;
+      if (e.status === 429 || e.status === 503)
+        res.setHeader("Retry-After", "60");
+      if (!req.complete) res.setHeader("Connection", "close");
+      if (!e.status) console.error(e.code || e.name);
+      send({ error: e.status ? e.message : "Lỗi máy chủ" });
+    }
+  },
+);
+server.maxConnections = 256;
+server.maxRequestsPerSocket = 100;
+server.listen(Number(PORT), local ? "127.0.0.1" : "0.0.0.0");

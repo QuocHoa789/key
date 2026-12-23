@@ -48,13 +48,26 @@ function notice(s) {
 }
 async function api(route, data) {
   let r;
+  let upload;
+  if (route === "file" && typeof data?.body === "string") {
+    const { body, ...meta } = data;
+    const bytes = new Blob([body]);
+    if (bytes.size > 10485760) throw Error("File vượt quá 10 MB");
+    upload = new Blob([JSON.stringify(meta), "\n", bytes], {
+      type: "application/octet-stream",
+    });
+  }
   try {
     r = await fetch("/api/" + route, {
       ...(data
         ? {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(data),
+            headers: {
+              "Content-Type": upload
+                ? "application/octet-stream"
+                : "application/json",
+            },
+            body: upload || JSON.stringify(data),
           }
         : {}),
       signal: AbortSignal.timeout(70000),
@@ -66,14 +79,12 @@ async function api(route, data) {
         : "Không kết nối được. Kiểm tra mạng rồi thử lại.",
     );
   }
-  const j = await r
-    .json()
-    .catch(() => ({
-      error:
-        "Máy chủ trả sai định dạng (HTTP " +
-        r.status +
-        "). Kiểm tra địa chỉ API.",
-    }));
+  const j = await r.json().catch(() => ({
+    error:
+      "Máy chủ trả sai định dạng (HTTP " +
+      r.status +
+      "). Kiểm tra địa chỉ API.",
+  }));
   if (r.status === 401 && state) location.reload();
   if (!r.ok || j.error) throw Error(j.error || "Có lỗi xảy ra");
   return j;
@@ -146,7 +157,7 @@ async function proof(key, path) {
     ),
   };
 }
-window.Noa = Object.freeze({
+window.VexzKey = window.Noa = Object.freeze({
   redeem: async (key) => api("redeem", await proof(key, "/api/redeem")),
   verify: async (key) => api("verify-key", await proof(key, "/api/verify-key")),
   exists: (key) => api("exists", { key }),
@@ -214,13 +225,13 @@ function portal(admin) {
       $("#entry output").textContent = "";
   };
   if (!admin) c.click();
-  $("#entry h1").textContent = admin ? "Đăng nhập quản trị" : "Redeem key";
+  $("#entry h1").textContent = admin ? "Đăng nhập" : "Redeem key";
   $("#entry p").textContent = admin
-    ? "Dùng mật khẩu quản trị để tiếp tục."
+    ? "Nhập mật khẩu để tiếp tục."
     : "Nhập key để kích hoạt trên trình duyệt này.";
   $("#inputs").innerHTML = admin
     ? field(
-        "Mật khẩu quản trị",
+        "Mật khẩu",
         "password",
         'type="password" placeholder="Nhập mật khẩu" autocomplete="current-password" required',
       )
@@ -245,7 +256,7 @@ function portal(admin) {
       "beforeend",
       "<small>" +
         icon("shield") +
-        "Mỗi key dùng cho một trình duyệt. Đổi trình duyệt hoặc xóa dữ liệu sẽ cần admin đặt lại.</small>",
+        "Mỗi key dùng cho một trình duyệt. Đổi trình duyệt hoặc xóa dữ liệu sẽ cần đặt lại thiết bị.</small>",
     );
     $("#inputs input").oninput = () => {
       $("#entry output").textContent = "";
@@ -347,7 +358,14 @@ function rows() {
           actions = "",
           bad = false;
         if (tab === "keys") {
-          title = "•••• " + esc(r.hint) + " &nbsp; " + esc(r.label);
+          title =
+            '<code class="license">' +
+            esc(
+              r.key ||
+                (r.unreadable ? "Chưa giải mã được · " : "Key cũ · ") + r.hint,
+            ) +
+            "</code>" +
+            (r.label ? "<small>" + esc(r.label) + "</small>" : "");
           sub =
             (r.device
               ? "Thiết bị #" + r.device.slice(0, 12)
@@ -359,6 +377,9 @@ function rows() {
           tag = status(r);
           bad = tag !== "Whitelist";
           actions =
+            (r.key
+              ? btn("Sao chép", "copykey", r.id)
+              : btn("Nhập lại key", "restore", r.id)) +
             btn("Quản lý", "manage", r.id) +
             btn(r.state === "deny" ? "Whitelist" : "Blacklist", "toggle", r.id);
         } else if (tab === "files") {
@@ -395,7 +416,7 @@ async function change(path, data) {
 function editor(f = {}) {
   openForm(
     f.id ? "Sửa file raw" : "Tải file raw lên",
-    `<label>Chọn file văn bản UTF-8 · tối đa 1 MiB<input type="file" id="upload"></label>
+    `<label>Chọn file văn bản UTF-8 · tối đa 10 MB<input type="file" id="upload"></label>
  ${field("Tên file", "name", 'required maxlength="120" value="' + esc(f.name) + '"')}
  <label>Quyền đọc<select name="scope"><option value="private">Cần key và thiết bị đã kích hoạt · POST</option><option value="public">Công khai · ai có link đều đọc được</option></select></label>
  <label>Nội dung<textarea id="editor" spellcheck="false" rows="11" name="body" placeholder="Dán nội dung vào đây…"></textarea></label>`,
@@ -407,7 +428,7 @@ function editor(f = {}) {
   $("#upload").onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    if (file.size > 1048576) return notice("Quá 1 MiB");
+    if (file.size > 10485760) return notice("Quá 10 MB");
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(
         await file.arrayBuffer(),
@@ -452,7 +473,7 @@ document.addEventListener("click", async (e) => {
           });
           openForm(
             "Đã tạo " + keys.length + " key",
-            "<p>Sao chép ngay. Key đầy đủ chỉ hiện một lần.</p><textarea readonly>" +
+            "<p>Bạn có thể xem và sao chép lại trong mục Key truy cập.</p><textarea readonly>" +
               keys.join("\n") +
               "</textarea>" +
               btn("Sao chép tất cả", "copy"),
@@ -464,6 +485,24 @@ document.addEventListener("click", async (e) => {
       await navigator.clipboard.writeText($("#box textarea").value);
       notice("Đã sao chép");
     }
+    if (a === "copykey") {
+      await navigator.clipboard.writeText(k.key);
+      notice("Đã sao chép key");
+    }
+    if (a === "restore")
+      openForm(
+        "Nhập lại key",
+        "<p>Nhập key gốc để đối chiếu với đuôi " +
+          esc(k.hint) +
+          ". Thiết bị và thời hạn được giữ nguyên.</p>" +
+          field(
+            "Key gốc",
+            "key",
+            'required autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="100"',
+          ),
+        "Đối chiếu và lưu",
+        (data) => change("key", { id, action: "restore", key: data.key }),
+      );
     if (a === "toggle")
       await change("key", {
         id,
@@ -471,7 +510,7 @@ document.addEventListener("click", async (e) => {
       });
     if (a === "manage")
       openForm(
-        "Key •••• " + k.hint,
+        k.key || "Key cũ · " + k.hint,
         `<p>${esc(k.label)}<br>Tạo lúc ${date(k.created)}<br>Lần cuối · ${k.lastuse ? date(k.lastuse) : "Chưa dùng"}<br>Hạn · ${date(k.expiry)}<br>Mã băm thiết bị · ${k.device || "Chưa gắn"}${k.device && !k.binding ? "<br>Key HWID cũ. Đặt lại thiết bị trước khi Redeem." : ""}</p><div class="actions">${btn("Đổi hạn", "expiry", id) + (k.device ? btn("Đặt lại thiết bị", "reset", id) + btn("Chặn thiết bị", "ban", id) : "") + btn("Xóa key", "remove", id, "red")}</div>`,
       );
     if (a === "expiry")
