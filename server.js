@@ -344,7 +344,146 @@ function readShortURL(obj) {
     (item && readShortURL(item))
   );
 }
+// Public errors and logs never include request URLs, API credentials or callback tokens.
+async function shortenLink4M(service, dest, secret) {
+  let http = 0;
+  function fail(code, message) {
+    console.warn("Link4M", code, "HTTP", http);
+    check(false, "Link4M [" + code + "] " + message, 502);
+  }
+  let key = service.key.replace(/^(['"])(.*)\1$/, "$2").trim();
+  if (key.startsWith("https://")) {
+    let parsed;
+    try {
+      parsed = new URL(key);
+    } catch {}
+    if (
+      parsed?.origin !== "https://link4m.co" ||
+      parsed.pathname !== "/api-shorten/v2"
+    )
+      fail("CONFIG", "Kiểm tra LINK4M_API_KEY trên Render.");
+    key = parsed.searchParams.get("api")?.trim() || "";
+  }
+  if (!key || /[\s?&#]/.test(key))
+    fail("CONFIG", "LINK4M_API_KEY chỉ cần chứa khóa.");
+  const endpoint = new URL(service.endpoint);
+  endpoint.searchParams.set("api", key);
+  endpoint.searchParams.set("url", dest);
+  let resp, body;
+  try {
+    resp = await fetch(endpoint.href, {
+      signal: AbortSignal.timeout(30000),
+      redirect: "manual",
+      headers: { Accept: "application/json, text/plain, */*" },
+    });
+    http = resp.status;
+    body = (await resp.text()).trim();
+  } catch (e) {
+    if (e.name === "TimeoutError" || e.name === "AbortError")
+      fail("TIMEOUT", "Máy chủ Link4M chưa phản hồi sau 30 giây.");
+    fail("NETWORK", "Render chưa kết nối được tới Link4M.");
+  }
+  if (http === 429) fail("RATE", "Quá nhiều yêu cầu. Vui lòng thử lại sau.");
+  if (
+    resp.headers.get("cf-mitigated") === "challenge" ||
+    (/^</.test(body) &&
+      /cf-chl-|cf-error-details|Attention Required! \| Cloudflare|challenge-platform|cf-browser-verification/i.test(
+        body,
+      ) &&
+      [200, 403, 503].includes(http))
+  )
+    fail(
+      "CF-" + http,
+      "Cloudflare phía Link4M chặn hoặc yêu cầu xác minh kết nối từ máy chủ.",
+    );
+  if (http >= 500) fail("HTTP-" + http, "Dịch vụ Link4M đang gặp lỗi.");
+  let value, obj;
+  if ([301, 302, 303, 307, 308].includes(http)) {
+    const location = resp.headers.get("location");
+    if (location)
+      try {
+        value = new URL(location, service.endpoint).href;
+      } catch {}
+  } else {
+    if (/^https?:\/\//i.test(body)) value = body;
+    else
+      try {
+        obj = JSON.parse(body);
+      } catch {}
+    if (
+      !resp.ok ||
+      obj?.success === false ||
+      ["error", "failed", "fail"].includes(String(obj?.status).toLowerCase())
+    ) {
+      const msg = String(obj?.message || obj?.error || "").toLowerCase();
+      if (
+        http === 401 ||
+        /api[ _-]?key|invalid api|api token|invalid token|khóa api|token không/.test(
+          msg,
+        )
+      )
+        fail("AUTH", "Kiểm tra LINK4M_API_KEY trên Render.");
+      if (/domain|destination|url|tên miền|liên kết/.test(msg))
+        fail(
+          "DEST",
+          "Link4M từ chối URL đích. Kiểm tra PUBLIC_ORIGIN và quy định tên miền.",
+        );
+      if (/limit|quota|giới hạn/.test(msg))
+        fail("LIMIT", "Tài khoản Link4M đã chạm hạn mức.");
+      if (!resp.ok) fail("HTTP-" + http, "Link4M từ chối yêu cầu từ máy chủ.");
+      fail(
+        "REJECTED",
+        "Link4M trả trạng thái lỗi. Kiểm tra tài khoản và quyền API.",
+      );
+    }
+    if (/^</.test(body))
+      fail("HTML", "Link4M trả về trang web thay vì dữ liệu API.");
+    if (!value)
+      try {
+        value = readShortURL(obj);
+      } catch {}
+  }
+  if (typeof value !== "string" || !value.trim())
+    fail("FORMAT", "Phản hồi thiếu URL rút gọn.");
+  value = value.trim();
+  if (value.length > 2048 || /\s/.test(value))
+    fail("FORMAT", "URL rút gọn không hợp lệ.");
+  let out, decoded;
+  try {
+    out = new URL(value.startsWith("//") ? "https:" + value : value);
+    decoded = decodeURIComponent(out.href);
+  } catch {
+    fail("FORMAT", "Không đọc được URL rút gọn.");
+  }
+  if (
+    decoded.includes(secret) ||
+    decoded.includes(key) ||
+    out.username ||
+    out.password ||
+    out.port ||
+    out.search ||
+    out.hash ||
+    !["https:", "http:"].includes(out.protocol) ||
+    out.pathname === "/" ||
+    out.pathname === endpoint.pathname
+  )
+    fail("URL", "Link4M trả về URL không an toàn hoặc không phải link ngắn.");
+  const hosts = service.hosts.split(",").map((x) => x.trim().toLowerCase());
+  if (
+    !hosts.includes(out.hostname) &&
+    !(out.hostname.startsWith("www.") && hosts.includes(out.hostname.slice(4)))
+  ) {
+    console.warn("Link4M HOST", out.hostname);
+    fail(
+      "HOST",
+      "Tên miền link ngắn chưa được cho phép. Admin kiểm tra Render Logs.",
+    );
+  }
+  out.protocol = "https:";
+  return out.href;
+}
 async function shorten(service, dest, secret) {
+  if (service.name === "Link4M") return shortenLink4M(service, dest, secret);
   try {
     const requestURL = new URL(service.endpoint);
     requestURL.searchParams.set(service.param, service.key);
@@ -395,7 +534,7 @@ async function shorten(service, dest, secret) {
     );
   }
 }
-const version = "vexzkey-v11";
+const version = "vexzkey-v12";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
