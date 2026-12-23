@@ -44,6 +44,9 @@ try {
         { key: { created: -1 } },
       ]),
     db.collection("links").createIndex({ created: -1 }),
+    db
+      .collection("passes")
+      .createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection("claims").createIndex({ link: 1 }),
     db.collection("files").createIndex({ updated: -1 }),
     db.collection("events").createIndex({ created: -1 }),
@@ -302,8 +305,97 @@ async function verify(b, path) {
   };
 }
 const cookies = local ? "noa" : "__Host-noa";
-// Load only the public UI. Secrets, test files and server source stay private.
-const version = "vexzkey-v9";
+// API credentials stay on Render. Never send the shortening request URL to the client.
+const services = [
+  {
+    name: "Link4M",
+    endpoint: "https://link4m.co/api-shorten/v2",
+    param: "api",
+    key: process.env.LINK4M_API_KEY?.trim(),
+    hosts: process.env.LINK4M_SHORT_HOSTS || "link4m.co,link4m.com",
+  },
+  {
+    name: "AzLink",
+    endpoint: "https://azlink.io/st",
+    param: "apikey",
+    key: process.env.AZLINK_API_KEY?.trim(),
+    hosts: process.env.AZLINK_SHORT_HOSTS || "azlink.io",
+  },
+].filter((x) => x.key);
+function readShortURL(obj) {
+  if (typeof obj === "string") return obj;
+  if (
+    !obj ||
+    typeof obj !== "object" ||
+    obj.success === false ||
+    ["error", "failed", "fail"].includes(String(obj.status).toLowerCase())
+  )
+    throw Error();
+  const item = obj.data ?? obj.result;
+  return (
+    obj.shortenedUrl ||
+    obj.short_url ||
+    obj.shortened_url ||
+    obj.shortUrl ||
+    obj.shortlink ||
+    obj.short_link ||
+    obj.link ||
+    obj.url ||
+    (item && readShortURL(item))
+  );
+}
+async function shorten(service, dest, secret) {
+  try {
+    const requestURL = new URL(service.endpoint);
+    requestURL.searchParams.set(service.param, service.key);
+    requestURL.searchParams.set("url", dest);
+    const resp = await fetch(requestURL.href, {
+      signal: AbortSignal.timeout(12000),
+      redirect: "manual",
+      headers: { Accept: "application/json, text/plain, */*" },
+    });
+    let value;
+    if ([301, 302, 303, 307, 308].includes(resp.status)) {
+      const loc = resp.headers.get("location");
+      if (!loc) throw Error();
+      value = new URL(loc, service.endpoint).href;
+    } else {
+      if (!resp.ok) throw Error();
+      const body = (await resp.text()).trim();
+      value = body.startsWith("https://")
+        ? body
+        : readShortURL(JSON.parse(body));
+    }
+    if (typeof value !== "string" || value.length > 2048 || /\s/.test(value))
+      throw Error();
+    const out = new URL(value);
+    if (
+      out.protocol !== "https:" ||
+      out.username ||
+      out.password ||
+      out.port ||
+      !service.hosts
+        .split(",")
+        .map((x) => x.trim())
+        .includes(out.hostname) ||
+      out.search ||
+      out.hash ||
+      out.pathname === "/" ||
+      out.pathname === new URL(service.endpoint).pathname ||
+      decodeURIComponent(out.href).includes(service.key) ||
+      decodeURIComponent(out.href).includes(secret)
+    )
+      throw Error();
+    return out.href;
+  } catch {
+    check(
+      false,
+      "Không tạo được link. Kiểm tra khóa API, định dạng phản hồi và tên miền link ngắn.",
+      502,
+    );
+  }
+}
+const version = "vexzkey-v11";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],
@@ -485,6 +577,55 @@ const server = createServer(
         cookie(secret, 28800);
         return send({ ok: true });
       }
+      if (post && path === "/api/start") {
+        limit("start:" + ip, 15);
+        const link = str(b.link, 32),
+          ticket = str(b.ticket, 64);
+        check(/^[a-f0-9]{32}$/.test(link) && /^[a-f0-9]{64}$/.test(ticket));
+        const receipt = hash(link + ":" + ticket);
+        if (await claims.findOne({ _id: receipt }))
+          return send({ existing: true });
+        check(
+          await links.findOne({
+            _id: link,
+            active: true,
+            $expr: { $lt: ["$used", "$quota"] },
+          }),
+          "Link đã tạm dừng, hết lượt hoặc không tồn tại.",
+          410,
+        );
+        check(
+          services.length,
+          "Chưa cấu hình dịch vụ vượt link trên Render.",
+          503,
+        );
+        if (!b.provider)
+          return send({ providers: services.map((x) => x.name) });
+        const service = services.find((x) => x.name === b.provider);
+        check(service, "Dịch vụ không khả dụng");
+        limit("short:" + ip, 6);
+        limit("short:global", 120);
+        const code = randomBytes(32).toString("hex");
+        const origin =
+          process.env.PUBLIC_ORIGIN || "https://key.qh123.workers.dev";
+        check(
+          /^https:\/\/[a-z0-9.-]+$/.test(origin),
+          "PUBLIC_ORIGIN không hợp lệ",
+          503,
+        );
+        const url = await shorten(
+          service,
+          origin + "/?start=" + link + "&pass=" + code,
+          code,
+        );
+        await db.collection("passes").insertOne({
+          _id: hash(code),
+          receipt,
+          provider: service.name,
+          expiresAt: new Date(Date.now() + 300000),
+        });
+        return send({ url });
+      }
       if (post && path === "/api/claim") {
         limit("claim:" + ip, 12);
         const personal = b.claim !== undefined;
@@ -526,6 +667,21 @@ const server = createServer(
                 return { key, expiry: saved.expiry };
               }
               check(!personal, "Link không còn hiệu lực.", 410);
+              check(
+                typeof b.pass === "string" && /^[0-9a-f]{64}$/.test(b.pass),
+                "Bạn cần vượt link trước.",
+                403,
+              );
+              const pass = await db.collection("passes").findOneAndDelete(
+                {
+                  _id: hash(b.pass),
+                  receipt,
+                  expiresAt: { $gt: new Date() },
+                  provider: { $in: services.map((x) => x.name) },
+                },
+                { session },
+              );
+              check(pass, "Mã đã hết hạn, đã dùng hoặc sai trình duyệt.", 403);
               const campaign = await links.findOneAndUpdate(
                 {
                   _id: link,

@@ -489,7 +489,7 @@ function editor(f = {}) {
 function showLink(id) {
   openForm(
     "Link nhận key",
-    "<p>Dán URL chung này vào ô đích của dịch vụ vượt link. Mỗi trình duyệt nhận URL riêng. Ai có URL chung đều có thể nhận key khi còn lượt.</p><textarea readonly>" +
+    "<p>Chia sẻ trực tiếp URL này. Người dùng chọn một dịch vụ, rồi quay lại trong cùng trình duyệt. Không rút gọn URL này lần nữa.</p><textarea readonly>" +
       esc(location.origin + "/?start=" + id) +
       "</textarea>" +
       btn("Sao chép link", "copy"),
@@ -700,9 +700,37 @@ async function receive(link) {
       );
     const ticket = await browserPair(link);
     if (!ticket) throw Error("Mở link này trong trình duyệt đã nhận key.");
+    const pass = new URLSearchParams(location.search).get("pass");
+    if (link.length === 32 && !pass) {
+      const info = await api("start", { link, ticket });
+      if (!info.existing) {
+        $("#entry h1").textContent = "Nhận key";
+        $("#entry p").textContent =
+          "Chọn một dịch vụ. Hoàn thành trong 5 phút và quay lại bằng trình duyệt này.";
+        for (const provider of info.providers) {
+          const button = document.createElement("button");
+          button.className = "primary";
+          button.textContent = "Vượt link qua " + provider;
+          button.onclick = async () => {
+            const buttons = $("#entry").querySelectorAll("button");
+            buttons.forEach((x) => (x.disabled = true));
+            try {
+              const result = await api("start", { link, ticket, provider });
+              if (result.existing) return location.reload();
+              location.assign(result.url);
+            } catch (e) {
+              $("#entry p").textContent = e.message;
+              buttons.forEach((x) => (x.disabled = false));
+            }
+          };
+          $("#entry").append(button);
+        }
+        return;
+      }
+    }
     const { key, expiry, claim } = await api(
       "claim",
-      link.length === 64 ? { claim: link, ticket } : { link, ticket },
+      link.length === 64 ? { claim: link, ticket } : { link, ticket, pass },
     );
     if (!/^[a-f0-9]{64}$/.test(claim))
       throw Error("Máy chủ chưa cập nhật. Hãy tải lại trang.");
@@ -732,6 +760,13 @@ async function receive(link) {
   } catch (err) {
     $("#entry h1").textContent = "Chưa nhận được key";
     $("#entry p").textContent = err.message;
+    if (/^[a-f0-9]{32}$/.test(link)) {
+      const retry = document.createElement("button");
+      retry.className = "primary";
+      retry.textContent = "Thử lại";
+      retry.onclick = () => location.replace("/?start=" + link);
+      $("#entry").append(retry);
+    }
     $("#entry").insertAdjacentHTML(
       "beforeend",
       '<a href="/">Về trang Redeem</a>',
