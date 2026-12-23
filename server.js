@@ -1,5 +1,12 @@
 import { createServer } from "node:http";
-import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import {
+  webcrypto,
+  randomInt,
+  randomBytes,
+  createHash,
+  timingSafeEqual,
+} from "node:crypto";
+import { isIP } from "node:net";
 import { readFileSync } from "node:fs";
 const {
   MONGODB_URI,
@@ -11,8 +18,7 @@ const {
 const local = LOCAL === "1" && !process.env.RENDER;
 if (!ADMIN_PASSWORD || ADMIN_PASSWORD.trim().length < 12)
   throw Error("ADMIN_PASSWORD cần ít nhất 12 ký tự");
-if (!local && (!MONGODB_URI || !EDGE_SECRET || EDGE_SECRET.length < 32))
-  throw Error("Thiếu MONGODB_URI hoặc EDGE_SECRET (32+ ký tự)");
+
 import { MongoClient } from "mongodb";
 if (!MONGODB_URI) throw Error("Thiếu MONGODB_URI");
 if (ADMIN_PASSWORD.trim().length > 512) throw Error("ADMIN_PASSWORD quá dài");
@@ -40,12 +46,17 @@ try {
       .createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 } catch (e) {
-  const reason = e.code === 18 || e.code === 8000 ? 'Kiểm tra database user và password đã mã hóa trong URI.'
-    : e.code === 13 ? 'Database user cần quyền readWrite trên noa.'
-    : e.name === 'MongoParseError' ? 'Sai định dạng MONGODB_URI.'
-    : e.name === 'MongoServerSelectionError' ? 'Kiểm tra các dải Outbound Render trong Atlas IP Access List, hostname và trạng thái cluster.'
-    : 'Kiểm tra MONGODB_URI, quyền readWrite trên noa và mạng.'
-  console.error('MongoDB startup failed', e.name, e.code ?? '', reason)
+  const reason =
+    e.code === 18 || e.code === 8000
+      ? "Kiểm tra database user và password đã mã hóa trong URI."
+      : e.code === 13
+        ? "Database user cần quyền readWrite trên noa."
+        : e.name === "MongoParseError"
+          ? "Sai định dạng MONGODB_URI."
+          : e.name === "MongoServerSelectionError"
+            ? "Kiểm tra các dải Outbound Render trong Atlas IP Access List, hostname và trạng thái cluster."
+            : "Kiểm tra MONGODB_URI, quyền readWrite trên noa và mạng.";
+  console.error("MongoDB startup failed", e.name, e.code ?? "", reason);
   process.exit(1);
 }
 const licenses = db.collection("licenses"),
@@ -94,35 +105,139 @@ async function audit(action) {
     console.error("Audit failed", e.name);
   }
 }
-async function verify(b, bind) {
+const challenges = db.collection("challenges");
+await challenges.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+function newKey() {
+  const chars =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let key;
+  do {
+    key = Array.from({ length: 24 }, () => chars[randomInt(chars.length)]).join(
+      "",
+    );
+  } while (!/[0-9]/.test(key) || !/[a-zA-Z]/.test(key));
+  return key;
+}
+const signedRoutes = [
+  "/api/redeem",
+  "/api/verify-key",
+  "/api/verify",
+  "/api/check",
+];
+const rawPath = /^\/raw\/[0-9a-f]{32}$/;
+async function issue(b) {
   const digest = hash(str(b.key, 100)),
-    device = hash(str(b.hwid, 256)),
-    now = Date.now();
+    path = str(b.path, 80);
+  check(signedRoutes.includes(path) || rawPath.test(path));
+  const entry = await licenses.findOne({ digest }, { projection: { _id: 1 } });
+  check(entry, "Không tìm thấy key", 404);
+  const nonce = randomBytes(32).toString("base64url");
+  await challenges.insertOne({
+    _id: nonce,
+    digest,
+    path,
+    expiresAt: new Date(Date.now() + 90000),
+  });
+  return { nonce };
+}
+async function verify(b, path) {
+  const digest = hash(str(b.key, 100));
+  const denied =
+    "Thiếu hoặc sai xác thực thiết bị. Hãy dùng đúng trình duyệt đã Redeem.";
   check(
-    !(await blocks.findOne({ _id: device })),
-    "Key hoặc HWID không hợp lệ, đã bị chặn hoặc hết hạn",
+    [b.nonce, b.publicKey, b.signature].every(
+      (x) => typeof x === "string" && x.length < 150 && /^[\w-]+$/.test(x),
+    ),
+    denied,
     403,
   );
-  // Match and bind in one operation so concurrent devices cannot claim the same key.
+  const nonce = await challenges.findOneAndDelete({
+    _id: b.nonce,
+    digest,
+    path,
+    expiresAt: { $gt: new Date() },
+  });
+  check(nonce, "Mã xác thực đã dùng hoặc hết hạn. Thử lại.", 403);
+  const raw = Buffer.from(b.publicKey, "base64url"),
+    sig = Buffer.from(b.signature, "base64url");
+  check(raw.length === 65 && raw[0] === 4 && sig.length === 64, denied, 403);
+  let ok = false;
+  try {
+    const key = await webcrypto.subtle.importKey(
+      "raw",
+      raw,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    ok = await webcrypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      key,
+      sig,
+      Buffer.from(b.nonce),
+    );
+  } catch {}
+  check(ok, denied, 403);
+  const device = hash(raw),
+    now = Date.now();
+  check(!(await blocks.findOne({ _id: device })), "Thiết bị đã bị chặn", 403);
+  const redeem = path === "/api/redeem";
   const filter = {
     digest,
     state: "allow",
-    device: { $in: [null, device] },
+    device: redeem ? { $in: [null, device] } : device,
     $or: [{ expiry: 0 }, { expiry: { $gt: now } }],
   };
-  const opt = { projection: { expiry: 1 } };
-  const row = bind
-    ? await licenses.findOneAndUpdate(
-        filter,
-        { $set: { device, lastuse: now }, $inc: { hits: 1 } },
-        opt,
-      )
-    : await licenses.findOne(filter, opt);
-  check(row, "Key hoặc HWID không hợp lệ, đã bị chặn hoặc hết hạn", 403);
-  return { valid: true, expiry: Number(row.expiry) };
+  const row = await licenses.findOneAndUpdate(
+    filter,
+    { $set: { device, lastuse: now, binding: "p256" }, $inc: { hits: 1 } },
+    { projection: { expiry: 1, device: 1 } },
+  );
+  if (!row) {
+    const current = await licenses.findOne({ digest });
+    check(
+      current &&
+        current.state === "allow" &&
+        (!current.expiry || current.expiry > now),
+      "Key đã bị khóa, xóa hoặc hết hạn",
+      403,
+    );
+    check(current.device, "Bạn cần Redeem key trước.", 403);
+    check(
+      false,
+      "Key đã gắn với thiết bị khác. Liên hệ admin để đặt lại.",
+      403,
+    );
+  }
+  return {
+    valid: true,
+    exists: true,
+    redeemed: true,
+    firstRedeem: !row.device,
+    expiry: Number(row.expiry),
+  };
 }
 const cookies = local ? "noa" : "__Host-noa";
+// Load only the public UI. Secrets, test files and server source stay private.
+const version = "noa-render-v5";
+const ui = new Map();
+for (const [file, type] of [
+  ["index.html", "text/html"],
+  ["style.css", "text/css"],
+  ["app.js", "text/javascript"],
+]) {
+  const body = readFileSync(new URL("./ui/" + file, import.meta.url), "utf8");
+  const page = file === "index.html";
+  const resource = { body, type };
+  for (const route of page
+    ? ["/", "/admin", "/admin/"]
+    : ["/" + file, "/noa-dark-v3/" + file]) {
+    ui.set(route, resource);
+  }
+}
 createServer(async (req, res) => {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Noa-Version", version);
   res.setHeader("Cache-Control", "private, no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader(
@@ -141,25 +256,42 @@ createServer(async (req, res) => {
       await db.command({ ping: 1 });
       return send({ ok: true });
     }
-    if (local && ["/", "/admin", "/app.js", "/style.css"].includes(path)) {
-      const page = ["/", "/admin"].includes(path);
-      return send(
-        readFileSync("ui" + (page ? "/index.html" : path)),
-        page
-          ? "text/html"
-          : path.endsWith("js")
-            ? "text/javascript"
-            : "text/css",
-      );
+    if (!post && ["GET", "HEAD"].includes(req.method)) {
+      if (path === "/version") return send(version, "text/plain");
+      if (path === "/admin/") {
+        res.writeHead(308, { Location: "/admin" });
+        return res.end();
+      }
+      const resource = ui.get(path);
+      if (resource) return send(resource.body, resource.type);
     }
     check(
-      local || same(req.headers["x-edge-secret"], EDGE_SECRET),
-      "Forbidden",
-      403,
+      path.startsWith("/api/") || path.startsWith("/raw/"),
+      "Không tìm thấy",
+      404,
     );
-    const ip = local ? req.socket.remoteAddress : req.headers["x-client-ip"];
-    limit(ip, 180);
     check(post || req.method === "GET", "Method", 405);
+    if (post && req.headers.origin) {
+      const origin = (local ? "http://" : "https://") + req.headers.host;
+      check(req.headers.origin === origin, "Nguồn yêu cầu không hợp lệ", 403);
+    }
+    // EDGE_SECRET authenticates forwarded IP metadata only. Both hosts require
+    // identical admin sessions and key checks, even on requests via the proxy.
+    const trustedProxy =
+      EDGE_SECRET?.length >= 32 &&
+      same(req.headers["x-edge-secret"], EDGE_SECRET);
+    const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim();
+    const candidates = local
+      ? []
+      : [
+          trustedProxy ? req.headers["x-client-ip"] : null,
+          req.headers["cf-connecting-ip"],
+          forwarded,
+        ];
+    const ip =
+      candidates.find((x) => typeof x === "string" && isIP(x)) ||
+      req.socket.remoteAddress;
+    limit(ip, 180);
     let b = {};
     if (post) {
       check(
@@ -202,6 +334,7 @@ createServer(async (req, res) => {
     }
     if (path === "/api/login" && post) {
       limit("login" + ip, 8);
+      limit("login:global", 60);
       check(
         same(str(b.password, 512), ADMIN_PASSWORD.trim()),
         "Sai mật khẩu",
@@ -215,14 +348,28 @@ createServer(async (req, res) => {
       cookie(secret, 28800);
       return send({ ok: true });
     }
-    if (post && ["/api/check", "/api/verify"].includes(path))
-      return send(await verify(b, path === "/api/verify"));
+    if (post && path === "/api/exists") {
+      limit("exists:" + ip, 30);
+      return send({
+        exists: Boolean(
+          await licenses.findOne(
+            { digest: hash(str(b.key, 100)) },
+            { projection: { _id: 1 } },
+          ),
+        ),
+      });
+    }
+    if (post && path === "/api/challenge") {
+      limit("proof:" + ip, 45);
+      return send(await issue(b));
+    }
+    if (post && signedRoutes.includes(path)) return send(await verify(b, path));
     if (/^\/raw\/[a-f0-9]{32}$/.test(path)) {
       const f = await files.findOne({ _id: path.slice(5) });
       check(f, "Không tìm thấy file", 404);
       if (f.scope === "private") {
-        check(post, "Cần key và HWID", 403);
-        await verify(b, true);
+        check(post, "Cần xác thực thiết bị", 403);
+        await verify(b, path);
       }
       return send(f.body, "text/plain");
     }
@@ -263,17 +410,17 @@ createServer(async (req, res) => {
       return b.days ? now + b.days * 86400000 : 0;
     };
     const label = () => str(b.label ?? "", 80, 0);
-    const hwid = () => (b.hwid ? hash(str(b.hwid, 256)) : null);
+
     if (path === "/api/create") {
       const count = b.count ?? 1,
         keys = [],
         end = expiry(),
-        device = hwid(),
+        device = null,
         note = label();
       check(Number.isInteger(count) && count >= 1 && count <= 50);
       const docs = [];
       for (let i = 0; i < count; i++) {
-        const k = "NOA-" + randomBytes(18).toString("base64url"),
+        const k = newKey(),
           id = uid();
         keys.push(k);
         docs.push({
@@ -303,7 +450,7 @@ createServer(async (req, res) => {
         let patch;
         if (["allow", "deny"].includes(action)) patch = { state: action };
         else if (action === "expiry") patch = { expiry: expiry() };
-        else if (action === "device") patch = { device: hwid() };
+        else if (action === "device") patch = { device: null, binding: null };
         else check(false);
         row = await licenses.findOneAndUpdate({ _id: id }, { $set: patch });
       }
@@ -314,13 +461,13 @@ createServer(async (req, res) => {
           allow: "Whitelist",
           deny: "Blacklist",
           expiry: "Đổi hạn",
-          device: "Đổi HWID",
+          device: "Đặt lại thiết bị",
         }[action] +
           " · " +
           row.hint,
       );
     } else if (path === "/api/block") {
-      const device = b.digest ? str(b.digest, 64) : hwid();
+      const device = str(b.digest, 64);
       check(device && /^[0-9a-f]{64}$/.test(device));
       if (b.remove === true) await blocks.deleteOne({ _id: device });
       else
