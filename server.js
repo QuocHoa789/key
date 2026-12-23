@@ -264,7 +264,7 @@ async function verify(b, path) {
   const row = await licenses.findOneAndUpdate(
     filter,
     { $set: { device, lastuse: now, binding: "p256" }, $inc: { hits: 1 } },
-    { projection: { expiry: 1, device: 1 } },
+    { projection: { expiry: 1, device: 1, id: 1, sealed: 1 } },
   );
   if (!row) {
     const current = await licenses.findOne({ digest });
@@ -282,6 +282,13 @@ async function verify(b, path) {
       403,
     );
   }
+  // Only remember a legacy key after successful device and license checks.
+  if (!row.sealed) {
+    await licenses.updateOne(
+      { _id: row._id, digest, sealed: null },
+      { $set: { sealed: seal(row.id, str(b.key, 100)) } },
+    );
+  }
   return {
     valid: true,
     exists: true,
@@ -292,7 +299,7 @@ async function verify(b, path) {
 }
 const cookies = local ? "noa" : "__Host-noa";
 // Load only the public UI. Secrets, test files and server source stay private.
-const version = "vexzkey-v6";
+const version = "vexzkey-v7";
 const ui = new Map();
 for (const [file, type] of [
   ["index.html", "text/html"],

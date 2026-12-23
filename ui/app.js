@@ -362,9 +362,15 @@ function rows() {
             '<code class="license">' +
             esc(
               r.key ||
-                (r.unreadable ? "Chưa giải mã được · " : "Key cũ · ") + r.hint,
+                (r.unreadable ? "Chưa giải mã được · " : "Đuôi key · ") +
+                  r.hint,
             ) +
             "</code>" +
+            (r.key
+              ? ""
+              : r.unreadable
+                ? "<small>Kiểm tra lại khóa mã hóa trên Render hoặc nhập key gốc.</small>"
+                : "<small>Bản cũ chỉ lưu mã băm. Sau khi người dùng Redeem hoặc kiểm tra thành công, tải lại trang để xem đủ key.</small>") +
             (r.label ? "<small>" + esc(r.label) + "</small>" : "");
           sub =
             (r.device
@@ -379,7 +385,7 @@ function rows() {
           actions =
             (r.key
               ? btn("Sao chép", "copykey", r.id)
-              : btn("Nhập lại key", "restore", r.id)) +
+              : btn("Nhập key gốc", "restore", r.id)) +
             btn("Quản lý", "manage", r.id) +
             btn(r.state === "deny" ? "Whitelist" : "Blacklist", "toggle", r.id);
         } else if (tab === "files") {
@@ -510,7 +516,7 @@ document.addEventListener("click", async (e) => {
       });
     if (a === "manage")
       openForm(
-        k.key || "Key cũ · " + k.hint,
+        k.key || "Đuôi key · " + k.hint,
         `<p>${esc(k.label)}<br>Tạo lúc ${date(k.created)}<br>Lần cuối · ${k.lastuse ? date(k.lastuse) : "Chưa dùng"}<br>Hạn · ${date(k.expiry)}<br>Mã băm thiết bị · ${k.device || "Chưa gắn"}${k.device && !k.binding ? "<br>Key HWID cũ. Đặt lại thiết bị trước khi Redeem." : ""}</p><div class="actions">${btn("Đổi hạn", "expiry", id) + (k.device ? btn("Đặt lại thiết bị", "reset", id) + btn("Chặn thiết bị", "ban", id) : "") + btn("Xóa key", "remove", id, "red")}</div>`,
       );
     if (a === "expiry")
